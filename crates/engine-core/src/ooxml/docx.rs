@@ -23,6 +23,8 @@ pub struct Body {
     tokens: Tokenizer,
     depth: usize,
     in_text: bool,
+    /// Depth inside `w:tabs`, whose `w:tab` children define tab stops, not text.
+    tabs: usize,
     fallback: usize,
     current: Option<Paragraph>,
     seen: u64,
@@ -88,7 +90,8 @@ impl Body {
                         }
                     }
                     "t" if self.depth > 0 => self.in_text = !*empty,
-                    "tab" if self.depth > 0 => self.push("\t")?,
+                    "tabs" if !*empty => self.tabs += 1,
+                    "tab" if self.depth > 0 && self.tabs == 0 => self.push("\t")?,
                     "br" | "cr" if self.depth > 0 => self.push("\n")?,
                     "pStyle" => {
                         let level = token.attribute("val").map_or(0, heading);
@@ -120,6 +123,7 @@ impl Body {
                 }
                 match *name {
                     "t" => self.in_text = false,
+                    "tabs" => self.tabs = self.tabs.saturating_sub(1),
                     "p" if self.depth > 0 => {
                         self.depth -= 1;
                         if self.depth == 0 {
