@@ -103,6 +103,9 @@ impl Strategy for Diff3Grapheme {
 struct Atom {
     key: String,
     style: usize,
+    /// A leaf inline node, whose `style` is the whole node. Recorded rather than read
+    /// from `key`: text may itself begin with U+FFFC.
+    leaf: bool,
 }
 
 #[derive(Default)]
@@ -142,6 +145,7 @@ fn atoms(value: &Value, styles: &mut Styles) -> Option<Vec<Atom>> {
         out.extend(text.graphemes(true).map(|g| Atom {
             key: g.to_string(),
             style,
+            leaf: false,
         }));
         Some(())
     };
@@ -173,6 +177,7 @@ fn atoms(value: &Value, styles: &mut Styles) -> Option<Vec<Atom>> {
                     out.push(Atom {
                         key,
                         style: styles.intern(child.clone()),
+                        leaf: true,
                     });
                 } else {
                     return None;
@@ -185,7 +190,7 @@ fn atoms(value: &Value, styles: &mut Styles) -> Option<Vec<Atom>> {
 }
 
 fn is_leaf(atom: &Atom) -> bool {
-    atom.key.starts_with(LEAF) && atom.key.len() > LEAF.len()
+    atom.leaf
 }
 
 /// Rebuild runs: adjacent atoms with one style coalesce into one text node.
@@ -586,6 +591,7 @@ fn merge_inner(i: &Inputs<'_>, ctx: &Context<'_>, acc: &mut Acc) -> Result<Value
             out.push(Atom {
                 key: b[k].key.clone(),
                 style,
+                leaf: b[k].leaf,
             });
         }
         let mut insert = e.insert.clone();
@@ -894,5 +900,34 @@ mod tests {
             {"type":"text","text":"ক্"},{"type":"text","text":"ষ","marks":[{"type":"bold"}]}]});
         assert_eq!(split_clusters(&split), 1);
         assert_eq!(split_clusters(&para(&[("ক্ষ", &[]), ("মা", &["bold"])])), 0);
+    }
+
+    #[test]
+    fn text_that_starts_with_the_leaf_marker_stays_text() {
+        // U+FFFC followed by a combining mark is one grapheme cluster of ordinary text.
+        // It was taken for a leaf node and rebuilt as a run with no `text` (#155).
+        let b = para(&[("hello", &[])]);
+        let t = para(&[("Xhello", &[])]);
+        let d = para(&[("hello\u{FFFC}\u{301}", &[])]);
+        let r = run(b, t, d, &[]);
+        assert_eq!(
+            r.outcome,
+            Outcome::Merged(para(&[("Xhello\u{FFFC}\u{301}", &[])]))
+        );
+
+        // Real leaf nodes next to such text are still rebuilt as nodes.
+        let with = |left: &str, right: &str| {
+            json!({"type":"paragraph","content":[
+                {"type":"text","text":left},
+                {"type":"hardBreak"},
+                {"type":"text","text":right}]})
+        };
+        let r = run(
+            with("ab", "\u{FFFC}\u{301}z"),
+            with("aYb", "\u{FFFC}\u{301}z"),
+            with("ab", "\u{FFFC}\u{301}zW"),
+            &[],
+        );
+        assert_eq!(r.outcome, Outcome::Merged(with("aYb", "\u{FFFC}\u{301}zW")));
     }
 }
