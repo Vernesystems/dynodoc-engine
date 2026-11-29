@@ -193,11 +193,11 @@ enum Command {
         #[arg(long)]
         through_seq: i64,
     },
-    /// Emit the generated OpenAPI document. With `--out`, write it there; otherwise
-    /// print to stdout. CI compares the committed `openapi.yaml` against `--out -` to
-    /// fail on drift (see SETUP.md).
+    /// Emit the generated OpenAPI document. With `--out`, write it there; otherwise (or
+    /// with `--out -`) print to stdout. CI generates a fresh copy and diffs it against
+    /// the committed `openapi.yaml` to fail on drift.
     Openapi {
-        /// File to write the spec to (defaults to stdout).
+        /// File to write the spec to; `-` or no value means stdout.
         #[arg(long)]
         out: Option<String>,
     },
@@ -342,12 +342,26 @@ fn openapi(out: Option<String>) -> anyhow::Result<()> {
     let yaml = ApiDoc::openapi()
         .to_yaml()
         .context("serializing the OpenAPI document to YAML failed")?;
+    write_openapi(out.as_deref(), &yaml, &mut std::io::stdout().lock())
+}
+
+/// Write `yaml` to the `--out` file, or to `stdout` when there is none or it is `-`.
+fn write_openapi(
+    out: Option<&str>,
+    yaml: &str,
+    stdout: &mut dyn std::io::Write,
+) -> anyhow::Result<()> {
     match out {
-        Some(path) => {
-            std::fs::write(&path, yaml).with_context(|| format!("writing {path} failed"))?;
+        Some(path) if path != "-" => {
+            std::fs::write(path, yaml).with_context(|| format!("writing {path} failed"))?;
             eprintln!("wrote OpenAPI spec to {path}");
         }
-        None => print!("{yaml}"),
+        _ => {
+            stdout
+                .write_all(yaml.as_bytes())
+                .context("writing the OpenAPI document to standard output failed")?;
+            stdout.flush()?;
+        }
     }
     Ok(())
 }
@@ -798,5 +812,34 @@ mod tests {
                 .command,
             Command::Openapi { out: Some(_) }
         ));
+    }
+
+    #[test]
+    fn openapi_out_dash_is_standard_output() {
+        // `--out -` wrote a file literally named `-` (#169).
+        let dash = std::path::Path::new("-");
+        let existed = dash.exists();
+        let mut stdout = Vec::new();
+        write_openapi(Some("-"), "openapi: 3.1.0\n", &mut stdout).unwrap();
+        assert_eq!(stdout, b"openapi: 3.1.0\n");
+        assert_eq!(dash.exists(), existed, "no file named `-` is written");
+
+        let mut stdout = Vec::new();
+        write_openapi(None, "openapi: 3.1.0\n", &mut stdout).unwrap();
+        assert_eq!(stdout, b"openapi: 3.1.0\n");
+
+        let dir = std::env::temp_dir().join(format!("engine-admin-openapi-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("openapi.yaml");
+        let mut stdout = Vec::new();
+        write_openapi(
+            Some(file.to_str().unwrap()),
+            "openapi: 3.1.0\n",
+            &mut stdout,
+        )
+        .unwrap();
+        assert!(stdout.is_empty());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "openapi: 3.1.0\n");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
