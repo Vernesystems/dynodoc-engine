@@ -182,6 +182,15 @@ mod tests {
         ));
         let ok = "<a>".repeat(128) + &"</a>".repeat(128);
         assert!(tokens(ok.as_bytes(), 64).is_ok());
+        // Character references are digits only; Rust's integer parsing also took a sign
+        // (#159).
+        use super::xml::unescape;
+        assert_eq!(unescape("&#x41;&#65;&#x1F600;").unwrap(), "AA😀");
+        for bad in [
+            "&#x+41;", "&#+65;", "&#x-41;", "&#-65;", "&#x;", "&#;", "&# 65;",
+        ] {
+            assert!(unescape(bad).is_err(), "{bad}");
+        }
         let long = format!("<a>{}</a>", "x".repeat(super::xml::MAX_TOKEN_BYTES + 10));
         assert!(matches!(
             tokens(long.as_bytes(), 1 << 16),

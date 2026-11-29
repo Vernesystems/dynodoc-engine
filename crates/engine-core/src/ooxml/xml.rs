@@ -74,10 +74,18 @@ pub fn unescape(raw: &str) -> Result<Cow<'_, str>, OoxmlError> {
             "quot" => '"',
             "apos" => '\'',
             _ => {
+                // Digits only: Rust's integer parsing also accepts a leading `+`, which XML
+                // character references do not allow.
                 let code = if let Some(hex) = entity.strip_prefix("#x") {
-                    u32::from_str_radix(hex, 16).ok()
+                    hex.bytes()
+                        .all(|b| b.is_ascii_hexdigit())
+                        .then(|| u32::from_str_radix(hex, 16).ok())
+                        .flatten()
                 } else if let Some(dec) = entity.strip_prefix('#') {
-                    dec.parse().ok()
+                    dec.bytes()
+                        .all(|b| b.is_ascii_digit())
+                        .then(|| dec.parse().ok())
+                        .flatten()
                 } else {
                     None
                 };
