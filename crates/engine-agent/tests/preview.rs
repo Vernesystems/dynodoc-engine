@@ -311,6 +311,33 @@ fn a_preview_never_exceeds_max_bytes() {
 }
 
 #[test]
+fn a_large_set_text_still_previews_with_detail_text() {
+    // A changed run was printed whole, so one block's word diff could exceed 64,000 bytes
+    // and the preview of a valid edit failed with `limit_exceeded` (#162).
+    let d = fixtures::document();
+    let p = &d.ids["purpose"];
+    let text = "word ".repeat(14_000);
+    let c = build(
+        &d.base,
+        json!([{"op": "set_text", "ref": rf(&d.base, p), "text": text.trim_end()}]),
+    );
+    for max in [MIN_MAX_BYTES, 4_096, MAX_MAX_BYTES] {
+        let r = preview(
+            &d.base.meta,
+            &d.base.state,
+            &c,
+            &PreviewOptions {
+                max_bytes: Some(max),
+                detail: Detail::Text,
+                ..PreviewOptions::default()
+            },
+        )
+        .unwrap_or_else(|e| panic!("max_bytes {max}: {e}"));
+        assert!(r.text.len() <= max);
+    }
+}
+
+#[test]
 fn a_preview_is_far_smaller_than_the_state() {
     // The token argument of spec 8.7 / AI-AGENT-TOKEN-EFFICIENCY: the response to a one-line
     // edit is a few hundred bytes however large the file is.
