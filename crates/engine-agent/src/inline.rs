@@ -457,8 +457,9 @@ impl Matcher {
             });
         }
         let base = regex::escape(find);
+        // Half boundaries, as `find` uses: whole words may start or end with punctuation.
         let pattern = if word {
-            format!(r"\b(?:{base})\b")
+            format!(r"\b{{start-half}}(?:{base})\b{{end-half}}")
         } else {
             base
         };
@@ -898,6 +899,14 @@ mod tests {
             [(1, 2), (3, 4)]
         );
         assert!(Matcher::new("", true, false).is_err());
+        // Whole words may start or end with punctuation (#161).
+        let words = |f: &str| {
+            Matcher::new(f, true, true)
+                .unwrap()
+                .ranges("I like C++ and C++x and .NET too")
+        };
+        assert_eq!(words("C++"), [(7, 10)]);
+        assert_eq!(words(".NET"), [(24, 28)]);
     }
 
     #[test]

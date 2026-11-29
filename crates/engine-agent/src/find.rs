@@ -108,8 +108,10 @@ fn build_regex(o: &FindOptions) -> Result<Regex, AgentError> {
     } else {
         regex::escape(&o.q)
     };
+    // Half boundaries: no word character just before or just after. Unlike `\b`, they
+    // hold for a query that starts or ends with punctuation (`C++`, `.NET`).
     let pattern = if o.word {
-        format!(r"\b(?:{base})\b")
+        format!(r"\b{{start-half}}(?:{base})\b{{end-half}}")
     } else {
         base
     };
@@ -387,7 +389,31 @@ pub fn find(
 
 #[cfg(test)]
 mod tests {
-    use super::snippet;
+    use super::{build_regex, snippet, FindOptions};
+
+    #[test]
+    fn whole_words_may_start_or_end_with_punctuation() {
+        // `\b` around `C++` demanded a word character after it (#161).
+        let starts = |q: &str, regex: bool| -> Vec<usize> {
+            let o = FindOptions {
+                q: q.into(),
+                regex,
+                case: true,
+                word: true,
+                ..FindOptions::default()
+            };
+            let text = "I like C++ and C++x and .NET too, cat concat cat.";
+            build_regex(&o)
+                .unwrap()
+                .find_iter(text)
+                .map(|m| m.start())
+                .collect()
+        };
+        assert_eq!(starts("C++", false), [7]);
+        assert_eq!(starts(".NET", false), [24]);
+        assert_eq!(starts("cat", false), [34, 45]);
+        assert_eq!(starts("c[a]t", true), [34, 45]);
+    }
 
     #[test]
     fn snippets_cut_on_characters() {
