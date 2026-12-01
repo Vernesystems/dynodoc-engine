@@ -2600,6 +2600,7 @@ async fn v4_relocations_are_rechecked_and_reviewed_merges_bind_their_resolution_
     let (status, _) = request(&app, "POST", &commits, &login, json!({"address":address})).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     let moved_at = publish_commit(&app, &login, project_id, &sign(moved)).await;
+    let moved_at = moved_at.as_str();
 
     // Lineage (decision 044): the moved item's derived id leads back to n1 in the report.
     let derived = relocation::dest_id(&spec_id, &engine_shared::NodeId("n1".into())).0;

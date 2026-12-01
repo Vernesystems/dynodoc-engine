@@ -321,7 +321,7 @@ impl relocation::History for PublishedHistory<'_, '_> {
         at: &Address,
     ) -> Result<engine_core::materializer::DocumentState, RepoError> {
         let mut store = PublishedStore {
-            db: &mut **self.tx,
+            db: self.tx,
             project: self.project,
             state_root: at.clone(),
             budget: READ_LIMIT,

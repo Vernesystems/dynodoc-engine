@@ -33,10 +33,13 @@ use crate::{
 use engine_shared::{DocumentId, NodeId};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+#[cfg(feature = "local")]
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 
 pub const MAX_RELOCATIONS: usize = 256;
 pub const MAX_NODES: usize = 10_000;
+#[cfg(feature = "local")]
 const MAX_ROOTS: usize = 256;
 const RELOCATION_DOMAIN: &[u8] = b"dynodoc.relocation\0v1\0";
 const DERIVE_DOMAIN: &[u8] = b"dynodoc.node-derive\0v1\0";

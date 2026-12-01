@@ -4485,7 +4485,7 @@ paths:
           minimum: 0
       - name: max_bytes
         in: query
-        description: Response budget in bytes (500 to 64000, default 16000)
+        description: Response budget in bytes (500 to 512000, default 16000)
         required: false
         schema:
           type: integer
@@ -4610,7 +4610,7 @@ paths:
           minimum: 0
       - name: max_bytes
         in: query
-        description: Response budget in bytes
+        description: Response budget in bytes (500 to 512000, default 16000)
         required: false
         schema:
           type: integer
@@ -5080,7 +5080,7 @@ paths:
           minimum: 0
       - name: max_bytes
         in: query
-        description: Response budget in bytes
+        description: Response budget in bytes (500 to 512000, default 16000)
         required: false
         schema:
           type: integer
@@ -7388,6 +7388,56 @@ paths:
           description: Changed since the revision in If-Match
       security:
       - paseto: []
+  /projects/{id}/nodes/{node}/lineage:
+    get:
+      tags:
+      - project history
+      operationId: project_node_lineage
+      parameters:
+      - name: id
+        in: path
+        description: Project
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: node
+        in: path
+        description: Node id in `document` at `head`
+        required: true
+        schema:
+          type: string
+      - name: document
+        in: query
+        description: The document holding the node at `head`
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: head
+        in: query
+        description: Published commit address to walk back from by first parents
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: 'Relocation steps, newest first: each names the commit, the record and the document and node the node came from. Derived ids are recomputed from the parent states (decision 044)'
+          content:
+            application/json:
+              schema: {}
+        '400':
+          description: Bad request or a limit reached
+        '401':
+          description: Authentication required
+        '403':
+          description: Membership or commit scope access denied
+        '404':
+          description: Project or commit not found
+      security:
+      - paseto: []
+      - device_session:
+        - history:read
   /projects/{id}/settings:
     post:
       tags: []

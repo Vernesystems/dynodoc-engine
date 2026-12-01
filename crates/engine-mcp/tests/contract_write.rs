@@ -32,6 +32,14 @@ fn args(value: Value) -> serde_json::Map<String, Value> {
 // --- the default profile did not change ----------------------------------------------------------
 
 #[test]
+fn the_response_cap_is_the_read_cap() {
+    assert_eq!(
+        engine_mcp::backend::READ_MAX_BYTES,
+        engine_agent::budget::READ_MAX_MAX_BYTES
+    );
+}
+
+#[test]
 fn the_read_only_profile_is_the_default_and_byte_for_byte_what_it_was() {
     // The file was written from the published definitions before the write tools existed.
     let before: Vec<Value> =
