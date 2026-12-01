@@ -11,7 +11,7 @@ on the wire. Asten's `asten-blocks` is the first such consumer.
   the tag:
 
   ```toml
-  engine-core = { git = "https://github.com/Vernesystems/dynodoc-engine", tag = "engine-v0.2.0", default-features = false }
+  engine-core = { git = "https://github.com/Vernesystems/dynodoc-engine", tag = "engine-v0.2.0", default-features = false, features = ["local"] }
   ```
 
 - While the version is `0.x`, a minor bump may break the Rust API or a wire format, and
@@ -20,10 +20,11 @@ on the wire. Asten's `asten-blocks` is the first such consumer.
 
 ## What the version covers
 
-- **Rust API:** `engine-shared`, and `engine-core` built with `default-features = false`.
-  That build has no database driver. The `persistence` feature and the server crates
-  (`engine-api`, `engine-admin`, `engine-mcp`) are covered only as far as their
-  changelog entries say.
+- **Rust API:** `engine-shared`, and `engine-core` built with `default-features = false`
+  (the pure modules) or with `features = ["local"]` (adds the SQLite project repository,
+  relocation, lineage and transparency, without the PostgreSQL driver). The
+  `persistence` feature and the server crates (`engine-api`, `engine-admin`, `engine-mcp`)
+  are covered only as far as their changelog entries say.
 - **Wire formats,** pinned by the vectors below: canonical JSON, fingerprints, event
   content and chain hashes, the state Merkle root, rich-text patches and merge results.
   A change to any of them is breaking. It gets a new vector file (`-v2`) beside the old
@@ -36,7 +37,7 @@ All files are in `crates/engine-core/tests/fixtures/`. Pin them by tag, for exam
 
 | File | Covers | Checked by |
 |---|---|---|
-| `conformance-v1.json` | canonical JSON and fingerprints, event content and chain hashes, state Merkle roots. Written by the independent `gen_conformance_vectors.py`, whose docstring states the rules. | `tests/conformance_vectors_test.rs` |
+| `conformance-v1.json` | canonical JSON and fingerprints, event content and chain hashes, state Merkle roots, range-anchor mapping through text ops. Written by the independent `gen_conformance_vectors.py`, whose docstring states the rules. | `tests/conformance_vectors_test.rs` |
 | `richtext-fixtures.json` | `RichTextPatch`: `make_patch(before, after)` and `apply_patch(before, patch)` | `tests/richtext_test.rs` |
 | `wasm-parity-v1.json` | canonical JSON lexemes, a 22-event log with its chain and replayed state hash, workspace merges and text merges | `crates/engine-wasm/tests/parity.rs` |
 | `merge-policy-v1.json` | merge-policy canonical form and hash | `tests/merge_policy_vectors_test.rs` |

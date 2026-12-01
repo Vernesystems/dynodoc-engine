@@ -270,7 +270,7 @@ mod tests {
     fn reference(object: &Object) -> Vec<u8> {
         // The previous shipped algorithm, kept only as a test oracle. It clones
         // values and allocates the full intermediate tree and output buffer.
-        crate::log::canonical_json(
+        crate::hashing::canonical_json(
             &serde_json::to_value(Envelope {
                 version: 1,
                 object: object.clone(),

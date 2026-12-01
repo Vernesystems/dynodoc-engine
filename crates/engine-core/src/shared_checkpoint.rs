@@ -74,7 +74,7 @@ pub enum Error {
     Json(#[from] serde_json::Error),
     #[error("checkpoint content I/O: {0}")]
     Io(#[from] std::io::Error),
-    #[cfg(feature = "persistence")]
+    #[cfg(feature = "local")]
     #[error("checkpoint database: {0}")]
     Db(#[from] sqlx::Error),
     #[cfg(feature = "persistence")]

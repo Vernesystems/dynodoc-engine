@@ -595,8 +595,12 @@ pub async fn write_state<S: ObjectStore>(
 }
 
 fn is_integrity_error(err: &Error) -> bool {
+    #[cfg(feature = "local")]
+    if matches!(err, Error::Db(_)) {
+        return true;
+    }
     #[cfg(feature = "persistence")]
-    if matches!(err, Error::Db(_) | Error::History(_)) {
+    if matches!(err, Error::History(_)) {
         return true;
     }
     matches!(

@@ -21,7 +21,12 @@ rules:
     32 zero bytes;
   * Merkle root over a state's nodes in id order: leaf SHA-256(0x00 || canonical node
     JSON), inner SHA-256(0x01 || left || right), an odd level padded with 32 zero
-    bytes; an empty state is 32 zero bytes.
+    bytes; an empty state is 32 zero bytes;
+  * range anchors (crates/engine-core/src/anchor.rs): a half-open range of Unicode
+    scalars moves through a text edit's ops. Text inserted exactly at a boundary stays
+    outside, text inserted strictly inside extends it; a deletion that overlaps the range,
+    or that holds an empty range strictly inside it, leaves it unresolved (null). An
+    empty range stays before text inserted at it.
 
 Both this script and the Rust code were written from the same rules; the vectors catch
 an implementation drift between them, not a misreading both share.
@@ -106,6 +111,48 @@ STATES = [
 ]
 
 
+def map_range(ops, start, end):
+    """Tag each old scalar with its index, replay the ops, read the range back."""
+    tags, old = [], 0
+    for op in ops:
+        if op["kind"] == "retain":
+            tags += [old + i for i in range(op["count"])]
+            old += op["count"]
+        elif op["kind"] == "delete":
+            lo, hi = old, old + op["count"]
+            if (lo < start < hi) if start == end else (lo < end and start < hi):
+                return None
+            old = hi
+        else:
+            tags += [None] * len(op["text"])
+    tags += list(range(old, max(old, end, start)))
+    kept_before = lambda limit: max([i + 1 for i, t in enumerate(tags) if t is not None and t < limit], default=0)
+    if start == end:
+        return [kept_before(start)] * 2
+    first = min([i for i, t in enumerate(tags) if t is not None and t >= start], default=len(tags))
+    return [first, max(first, kept_before(end))]
+
+
+R, D, I = (lambda n: {"kind": "retain", "count": n}), (lambda n: {"kind": "delete", "count": n}), (lambda t: {"kind": "insert", "text": t, "style": 0})
+# "hello world" (11 scalars); the anchor is "world" = 6..11 unless stated.
+ANCHORS = [
+    ("insert before", [R(6), I("big "), R(5)], 6, 11),
+    ("insert at the start boundary", [R(6), I("X"), R(5)], 6, 11),
+    ("insert at the end boundary", [R(11), I("!")], 6, 11),
+    ("insert strictly inside", [R(8), I("-"), R(3)], 6, 11),
+    ("delete before", [D(6), R(5)], 6, 11),
+    ("delete overlapping the start", [R(5), D(2), R(4)], 6, 11),
+    ("delete inside", [R(7), D(2), R(2)], 6, 11),
+    ("delete after the end", [R(11), D(0)], 6, 8),
+    ("delete adjacent after", [R(8), D(3)], 6, 8),
+    ("implicit retain after the last op", [I("> ")], 6, 11),
+    ("empty range, insert at it", [R(1), I("X"), R(10)], 1, 1),
+    ("empty range, delete around it", [D(2), R(9)], 1, 1),
+    ("empty range, delete ending at it", [D(1), R(10)], 1, 1),
+    ("multi-byte inserts count scalars", [R(6), I("👩🏽‍🔬"), R(5)], 6, 11),
+]
+
+
 def main():
     chain, prev = [], ZERO
     for event_type, target, payload, actor in EVENTS:
@@ -133,6 +180,7 @@ def main():
         ],
         "event_chain": chain,
         "merkle_root": [{"name": n, "nodes": nodes, "root": merkle_root(nodes).hex()} for n, nodes in STATES],
+        "range_anchor": [{"name": n, "ops": ops, "start": a, "end": b, "mapped": map_range(ops, a, b)} for n, ops, a, b in ANCHORS],
     }
     here = os.path.dirname(os.path.abspath(__file__))
     with open(os.path.join(here, "conformance-v1.json"), "w", encoding="utf-8", newline="\n") as f:

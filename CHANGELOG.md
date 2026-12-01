@@ -12,6 +12,17 @@ below down to `0.1.0` shipped since 2026-09-22; the `engine-v0.1.0` tag (`bb007d
 
 - Versioning policy and published wire vectors for other engines
   (`docs/CONSUMER-CONTRACT.md`, `tests/fixtures/conformance-v1.json`).
+- `engine-core` feature `local`: the SQLite project repository, relocation, lineage,
+  transparency and encrypted projects without the PostgreSQL driver.
+  `persistence` = `local` + PostgreSQL. `cargo tree -e features,no-dev -p engine-core
+  --no-default-features --features local` shows no `sqlx-postgres`.
+- Range anchors (`engine_core::anchor`, docs/COMMENT-RANGE-ANCHOR-PROPOSAL.md): check a
+  scalar range against a node's content hash and quote, move it through verified
+  rich-text patches (boundary inserts stay outside; overlapping deletes and structural
+  edits leave it unresolved), and suggest a new range from the quote and context.
+  Pure, with vectors in `conformance-v1.json`. Ported from Asten's `asten-blocks`,
+  whose spans expand at boundaries and shrink at deletions instead. No event, API or
+  stored-format change: nothing records anchors yet.
 - Browser-assisted CLI login endpoints (#154) and operator CLI fixes (#153).
 - Dependencies: url 2.5.9 (#147), thiserror 2 (#149), getrandom 0.4.3 (#148),
   zeroize 1.9.2 (#150).

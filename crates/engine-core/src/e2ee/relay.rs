@@ -84,7 +84,7 @@ pub fn open_answer(
 fn stable(fields: &Value) -> Vec<u8> {
     let mut rest = fields.as_object().cloned().unwrap_or_default();
     rest.remove("block_hash");
-    crate::log::canonical_json(&Value::Object(rest))
+    crate::hashing::canonical_json(&Value::Object(rest))
 }
 
 /// A manifest block hash: unkeyed SHA-256 (plaintext projects, decision 028) or keyed

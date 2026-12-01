@@ -1,10 +1,10 @@
 //! Account enrollment proof. This proves possession of a signing key; the server
 //! must also authenticate the account and consume its own unexpired challenge.
-#[cfg(feature = "persistence")]
+#[cfg(feature = "local")]
 use super::hex;
 use super::{unhex, Error};
 use crate::shared_checkpoint::canonical::CanonicalValue;
-#[cfg(feature = "persistence")]
+#[cfg(feature = "local")]
 use ring::signature;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -59,7 +59,7 @@ pub struct Proof {
     pub signature: String,
 }
 
-#[cfg(feature = "persistence")]
+#[cfg(feature = "local")]
 impl Proof {
     /// Callers verify the server/account displayed by the authenticated session.
     /// Requiring both expected IDs prevents blindly signing a substituted scope.

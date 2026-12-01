@@ -74,3 +74,23 @@ fn rich_text_patches_make_and_apply() {
         assert_eq!(serde_json::to_value(&made).unwrap(), case["patch"], "{i}");
     }
 }
+
+#[test]
+fn range_anchors_move_through_text_ops() {
+    let v = vectors();
+    for case in v["range_anchor"].as_array().unwrap() {
+        let ops: Vec<engine_shared::richtext::TextOp> =
+            serde_json::from_value(case["ops"].clone()).unwrap();
+        let (start, end) = (
+            case["start"].as_u64().unwrap() as u32,
+            case["end"].as_u64().unwrap() as u32,
+        );
+        let expected: Option<(u32, u32)> = serde_json::from_value(case["mapped"].clone()).unwrap();
+        assert_eq!(
+            engine_core::anchor::map_ops(&ops, start, end),
+            expected,
+            "{}",
+            case["name"]
+        );
+    }
+}

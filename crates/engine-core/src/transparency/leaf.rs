@@ -150,7 +150,7 @@ impl Leaf {
 
     /// Canonical JSON data of the leaf.
     pub fn data(&self) -> Result<Vec<u8>, Error> {
-        let data = crate::log::canonical_json(&self.to_value());
+        let data = crate::hashing::canonical_json(&self.to_value());
         if data.len() > MAX_LEAF_BYTES {
             return Err(Error::InvalidLeaf("data is longer than 256 bytes"));
         }
@@ -187,7 +187,7 @@ impl Leaf {
         let value: Value =
             serde_json::from_slice(data).map_err(|_| Error::InvalidLeaf("not valid JSON"))?;
         let leaf = Self::from_value(&value)?;
-        if crate::log::canonical_json(&leaf.to_value()) != data {
+        if crate::hashing::canonical_json(&leaf.to_value()) != data {
             return Err(Error::InvalidLeaf("not canonical JSON"));
         }
         Ok(leaf)

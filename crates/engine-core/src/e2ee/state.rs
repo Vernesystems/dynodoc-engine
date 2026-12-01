@@ -10,7 +10,7 @@
 //! shortcut: the node map is a sorted index of at most 256 entries per object, not the v1
 //! hash-routed radix map, so an edit rewrites a leaf and the path above it but inserts
 //! shift leaf boundaries; switch to the radix map when sealed documents pass ~10,000 nodes.
-#[cfg(feature = "persistence")]
+#[cfg(feature = "local")]
 use super::{keys::Key, seal::Context};
 use super::{
     seal::{self, Kind},
@@ -22,7 +22,7 @@ use engine_shared::NodeId;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
-#[cfg(feature = "persistence")]
+#[cfg(feature = "local")]
 use uuid::Uuid;
 
 pub const MAGIC: &[u8] = b"DYNOTYP\0\x04";
@@ -166,7 +166,7 @@ pub fn references(expected: &Address, bytes: &[u8]) -> Result<Vec<Address>, Erro
 }
 
 /// The keys of one epoch for one document.
-#[cfg(feature = "persistence")]
+#[cfg(feature = "local")]
 pub struct EpochKeys {
     pub key_id: [u8; 8],
     pub doc: Key,
@@ -403,7 +403,7 @@ pub fn assemble(
 
 /// Seal a document state under one epoch. Nodes whose fields and name equal `previous`
 /// keep their sealed object and revision; changed nodes get `rev + 1` and a new object.
-#[cfg(feature = "persistence")]
+#[cfg(feature = "local")]
 pub fn write(
     state: &DocumentState,
     project: Uuid,
@@ -602,7 +602,7 @@ pub fn read_with(
 
 /// Rebuild a document state from its structural graph, opening every sealed leaf at the
 /// position the reader derives from the clear records.
-#[cfg(feature = "persistence")]
+#[cfg(feature = "local")]
 pub fn read(
     root: &Address,
     objects: &BTreeMap<Address, Vec<u8>>,

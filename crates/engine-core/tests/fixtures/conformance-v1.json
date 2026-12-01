@@ -237,5 +237,295 @@
       ],
       "root": "6054cc146472972eb0d2a4f3021fcccc317374623e6678e7a01054c515e3cb5b"
     }
+  ],
+  "range_anchor": [
+    {
+      "name": "insert before",
+      "ops": [
+        {
+          "kind": "retain",
+          "count": 6
+        },
+        {
+          "kind": "insert",
+          "text": "big ",
+          "style": 0
+        },
+        {
+          "kind": "retain",
+          "count": 5
+        }
+      ],
+      "start": 6,
+      "end": 11,
+      "mapped": [
+        10,
+        15
+      ]
+    },
+    {
+      "name": "insert at the start boundary",
+      "ops": [
+        {
+          "kind": "retain",
+          "count": 6
+        },
+        {
+          "kind": "insert",
+          "text": "X",
+          "style": 0
+        },
+        {
+          "kind": "retain",
+          "count": 5
+        }
+      ],
+      "start": 6,
+      "end": 11,
+      "mapped": [
+        7,
+        12
+      ]
+    },
+    {
+      "name": "insert at the end boundary",
+      "ops": [
+        {
+          "kind": "retain",
+          "count": 11
+        },
+        {
+          "kind": "insert",
+          "text": "!",
+          "style": 0
+        }
+      ],
+      "start": 6,
+      "end": 11,
+      "mapped": [
+        6,
+        11
+      ]
+    },
+    {
+      "name": "insert strictly inside",
+      "ops": [
+        {
+          "kind": "retain",
+          "count": 8
+        },
+        {
+          "kind": "insert",
+          "text": "-",
+          "style": 0
+        },
+        {
+          "kind": "retain",
+          "count": 3
+        }
+      ],
+      "start": 6,
+      "end": 11,
+      "mapped": [
+        6,
+        12
+      ]
+    },
+    {
+      "name": "delete before",
+      "ops": [
+        {
+          "kind": "delete",
+          "count": 6
+        },
+        {
+          "kind": "retain",
+          "count": 5
+        }
+      ],
+      "start": 6,
+      "end": 11,
+      "mapped": [
+        0,
+        5
+      ]
+    },
+    {
+      "name": "delete overlapping the start",
+      "ops": [
+        {
+          "kind": "retain",
+          "count": 5
+        },
+        {
+          "kind": "delete",
+          "count": 2
+        },
+        {
+          "kind": "retain",
+          "count": 4
+        }
+      ],
+      "start": 6,
+      "end": 11,
+      "mapped": null
+    },
+    {
+      "name": "delete inside",
+      "ops": [
+        {
+          "kind": "retain",
+          "count": 7
+        },
+        {
+          "kind": "delete",
+          "count": 2
+        },
+        {
+          "kind": "retain",
+          "count": 2
+        }
+      ],
+      "start": 6,
+      "end": 11,
+      "mapped": null
+    },
+    {
+      "name": "delete after the end",
+      "ops": [
+        {
+          "kind": "retain",
+          "count": 11
+        },
+        {
+          "kind": "delete",
+          "count": 0
+        }
+      ],
+      "start": 6,
+      "end": 8,
+      "mapped": [
+        6,
+        8
+      ]
+    },
+    {
+      "name": "delete adjacent after",
+      "ops": [
+        {
+          "kind": "retain",
+          "count": 8
+        },
+        {
+          "kind": "delete",
+          "count": 3
+        }
+      ],
+      "start": 6,
+      "end": 8,
+      "mapped": [
+        6,
+        8
+      ]
+    },
+    {
+      "name": "implicit retain after the last op",
+      "ops": [
+        {
+          "kind": "insert",
+          "text": "> ",
+          "style": 0
+        }
+      ],
+      "start": 6,
+      "end": 11,
+      "mapped": [
+        8,
+        13
+      ]
+    },
+    {
+      "name": "empty range, insert at it",
+      "ops": [
+        {
+          "kind": "retain",
+          "count": 1
+        },
+        {
+          "kind": "insert",
+          "text": "X",
+          "style": 0
+        },
+        {
+          "kind": "retain",
+          "count": 10
+        }
+      ],
+      "start": 1,
+      "end": 1,
+      "mapped": [
+        1,
+        1
+      ]
+    },
+    {
+      "name": "empty range, delete around it",
+      "ops": [
+        {
+          "kind": "delete",
+          "count": 2
+        },
+        {
+          "kind": "retain",
+          "count": 9
+        }
+      ],
+      "start": 1,
+      "end": 1,
+      "mapped": null
+    },
+    {
+      "name": "empty range, delete ending at it",
+      "ops": [
+        {
+          "kind": "delete",
+          "count": 1
+        },
+        {
+          "kind": "retain",
+          "count": 10
+        }
+      ],
+      "start": 1,
+      "end": 1,
+      "mapped": [
+        0,
+        0
+      ]
+    },
+    {
+      "name": "multi-byte inserts count scalars",
+      "ops": [
+        {
+          "kind": "retain",
+          "count": 6
+        },
+        {
+          "kind": "insert",
+          "text": "👩🏽‍🔬",
+          "style": 0
+        },
+        {
+          "kind": "retain",
+          "count": 5
+        }
+      ],
+      "start": 6,
+      "end": 11,
+      "mapped": [
+        10,
+        15
+      ]
+    }
   ]
 }

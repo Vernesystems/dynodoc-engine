@@ -35,7 +35,7 @@ struct Decided {
 
 /// What a document-level collection does after its rule was consulted.
 #[cfg_attr(
-    not(feature = "persistence"),
+    not(feature = "local"),
     allow(dead_code, reason = "used by repository convergence")
 )]
 pub(crate) enum Collected {
@@ -241,7 +241,7 @@ impl<'a> Engine<'a> {
     /// one-sided collections are left to the whole-collection choice, which gives
     /// the same value; only a real three-way difference reaches a rule.
     #[cfg_attr(
-        not(feature = "persistence"),
+        not(feature = "local"),
         allow(dead_code, reason = "used by repository convergence")
     )]
     pub(crate) fn collection(
