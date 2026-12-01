@@ -738,7 +738,7 @@ checksum = "1aaf95b3e5c8f23aa320147307562d361db0ae0d51242340f558153b4eb2439b"
 
 [[package]]
 name = "dynodoc-engine-wasm"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64",
  "engine-core",
@@ -808,7 +808,7 @@ checksum = "34aa73646ffb006b8f5147f3dc182bd4bcb190227ce861fc4a4844bf8e3cb2c0"
 
 [[package]]
 name = "engine-admin"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -831,7 +831,7 @@ dependencies = [
 
 [[package]]
 name = "engine-agent"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "engine-core",
  "engine-shared",
@@ -846,7 +846,7 @@ dependencies = [
 
 [[package]]
 name = "engine-api"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -882,7 +882,7 @@ dependencies = [
 
 [[package]]
 name = "engine-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "base64",
@@ -919,7 +919,7 @@ dependencies = [
 
 [[package]]
 name = "engine-mcp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "engine-agent",
@@ -935,7 +935,7 @@ dependencies = [
 
 [[package]]
 name = "engine-shared"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64",
  "chrono",
