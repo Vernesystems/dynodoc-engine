@@ -14,6 +14,7 @@ use axum::{
 };
 use base64::Engine;
 use chrono::{DateTime, Utc};
+use engine_shared::NodeId;
 use ring::rand::SecureRandom;
 use serde_json::json;
 use sqlx::PgConnection;
@@ -166,6 +167,14 @@ async fn execute_create_export_tokens(
         ));
     }
 
+    // The `node` table holds the head state only; an earlier revision is read from history
+    // so the carrier maps the nodes that existed at the revision it names.
+    let historical = if seq < head {
+        Some(crate::reviews::state_through(&mut tx, id, seq).await?)
+    } else {
+        None
+    };
+
     let target_nodes = match req.node_ids {
         Some(nodes) => {
             if nodes.is_empty() || nodes.len() > MAX_EXPORT_MAPPINGS {
@@ -173,28 +182,51 @@ async fn execute_create_export_tokens(
                     "node_ids must contain between 1 and {MAX_EXPORT_MAPPINGS} items"
                 )));
             }
-            let existing: Vec<String> =
-                sqlx::query_scalar("select id from node where document_id = $1 and id = any($2)")
-                    .bind(id)
-                    .bind(&nodes)
-                    .fetch_all(&mut *tx)
-                    .await?;
-            let existing_set: HashSet<String> = existing.into_iter().collect();
+            let existing_set: HashSet<String> = match &historical {
+                Some(state) => nodes
+                    .iter()
+                    .filter(|n| state.nodes.contains_key(&NodeId((*n).clone())))
+                    .cloned()
+                    .collect(),
+                None => sqlx::query_scalar::<_, String>(
+                    "select id from node where document_id = $1 and id = any($2)",
+                )
+                .bind(id)
+                .bind(&nodes)
+                .fetch_all(&mut *tx)
+                .await?
+                .into_iter()
+                .collect(),
+            };
             for node in &nodes {
                 if !existing_set.contains(node) {
-                    return Err(bad(&format!("Node {node} does not exist in this document")));
+                    return Err(bad(&if historical.is_some() {
+                        format!("Node {node} does not exist in this document at revision {seq}")
+                    } else {
+                        format!("Node {node} does not exist in this document")
+                    }));
                 }
             }
             nodes
         }
         None => {
-            let nodes: Vec<String> = sqlx::query_scalar(
-                "select id from node where document_id = $1 and deleted = false order by id limit $2",
-            )
-            .bind(id)
-            .bind((MAX_EXPORT_MAPPINGS + 1) as i64)
-            .fetch_all(&mut *tx)
-            .await?;
+            let nodes: Vec<String> = match &historical {
+                // BTreeMap order is id order, as `order by id` gives at head.
+                Some(state) => state
+                    .nodes
+                    .values()
+                    .filter(|n| !n.deleted)
+                    .take(MAX_EXPORT_MAPPINGS + 1)
+                    .map(|n| n.id.0.clone())
+                    .collect(),
+                None => sqlx::query_scalar(
+                    "select id from node where document_id = $1 and deleted = false order by id limit $2",
+                )
+                .bind(id)
+                .bind((MAX_EXPORT_MAPPINGS + 1) as i64)
+                .fetch_all(&mut *tx)
+                .await?,
+            };
             if nodes.is_empty() {
                 return Err(bad("Document has no nodes to export"));
             }

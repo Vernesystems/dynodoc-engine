@@ -582,6 +582,63 @@ async fn deleted_nodes_reported_without_rebinding(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = "../../migrations")]
+async fn an_earlier_revision_maps_the_nodes_of_that_revision(pool: PgPool) {
+    // The nodes were taken from the head state whatever `revision` said (#165).
+    let router = app(test_state(pool.clone()));
+    let user = seed_identity(&pool, "user-revision@example.com").await;
+    let auth = bearer(user);
+
+    let (doc_id, node1, node2) = create_doc_with_nodes(&router, &auth, "Revision Doc").await;
+    let node3 = ulid::Ulid::generate().to_string();
+    // Revision 3 creates node3, revision 4 deletes node2.
+    let (status, result) = send(
+        &router,
+        auth_post(
+            &format!("/documents/{doc_id}/batch"),
+            &auth,
+            &json!({
+                "base_seq": 2,
+                "ops": [
+                    {"type": "NodeCreated", "node_id": node3, "node_type": "item", "parent_id": node1, "pos": "a1", "fields": {"label": "Later", "type": "text", "name": "field2"}},
+                    {"type": "NodeDeleted", "node_id": node2}
+                ]
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+
+    let mint = |body: Value| auth_post(&format!("/documents/{doc_id}/export-tokens"), &auth, &body);
+    let mapped = |resp: &Value| -> HashSet<String> {
+        resp["mappings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["node_id"].as_str().unwrap().to_string())
+            .collect()
+    };
+
+    // All live nodes at revision 2: node1 and node2, not node3.
+    let (status, resp) = send(&router, mint(json!({"revision": 2}))).await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+    assert_eq!(resp["revision"], 2);
+    assert_eq!(mapped(&resp), HashSet::from([node1.clone(), node2.clone()]));
+
+    // At head: node1 and node3.
+    let (status, resp) = send(&router, mint(json!({}))).await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+    assert_eq!(resp["revision"], 4);
+    assert_eq!(mapped(&resp), HashSet::from([node1.clone(), node3.clone()]));
+
+    // Named nodes are checked against the revision too.
+    let (status, resp) = send(&router, mint(json!({"revision": 2, "node_ids": [node2]}))).await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+    assert_eq!(mapped(&resp), HashSet::from([node2.clone()]));
+    let (status, resp) = send(&router, mint(json!({"revision": 2, "node_ids": [node3]}))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{resp}");
+}
+
+#[sqlx::test(migrations = "../../migrations")]
 async fn audited_document_erasure_purges_export_tokens(pool: PgPool) {
     let runtime = RuntimeDatabase::new(pool).await;
     let mut state = test_state(runtime.pool.clone());
