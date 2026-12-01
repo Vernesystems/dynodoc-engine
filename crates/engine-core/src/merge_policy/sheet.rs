@@ -462,7 +462,10 @@ pub fn rewrite(formula: &str, shift: Shift, label: Option<&str>) -> String {
                 let lo2 = if lo > shift.at { lo - 1 } else { lo };
                 let hi2 = if hi >= shift.at { hi - 1 } else { hi };
                 Some((lo2, hi2))
-            };
+            }
+            // Back to the written orientation: each end keeps its own column, so a
+            // reversed range (`C1:A1`) stays reversed.
+            .map(|(a, b)| if c1 <= c2 { (a, b) } else { (b, a) });
             let (s, e) = (toks[k].start, toks[k + 2].end);
             let replacement = match mapped {
                 Some((a, b)) => format!(
@@ -901,6 +904,32 @@ mod tests {
         assert_eq!(rewrite("=B1+C1", del, None), "=#REF!+B1");
         assert_eq!(rewrite("=SUM(A1:C1)", del, None), "=SUM(A1:B1)");
         assert_eq!(rewrite("=SUM(B1:B3)", del, None), "=SUM(#REF!)");
+    }
+
+    #[test]
+    fn a_reversed_range_keeps_its_orientation() {
+        // Both ends were rewritten as (min, max), turning `C1:A1` into `A1:C1` even when
+        // nothing moved and giving each end the other end's column (#158).
+        let far = Shift {
+            insert: true,
+            at: 10,
+        };
+        assert_eq!(rewrite("=SUM(C1:A1)", far, None), "=SUM(C1:A1)");
+        assert_eq!(
+            same_formula(&rewrite("=SUM(C1:A1)", far, None), "=SUM(C1:A1)"),
+            Some(true)
+        );
+        let ins = Shift {
+            insert: true,
+            at: 1,
+        };
+        assert_eq!(rewrite("=SUM(C1:A1)", ins, None), "=SUM(D1:A1)");
+        assert_eq!(rewrite("=SUM($C$1:A2)", ins, None), "=SUM($D$1:A2)");
+        let del = Shift {
+            insert: false,
+            at: 1,
+        };
+        assert_eq!(rewrite("=SUM(C1:A1)", del, None), "=SUM(B1:A1)");
     }
 
     fn grid(columns: u32, rows: &[(&str, &[&str])]) -> Grid {
