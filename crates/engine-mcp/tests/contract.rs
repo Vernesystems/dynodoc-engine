@@ -127,7 +127,8 @@ fn the_definitions_stay_small() {
         .map(|d| serde_json::to_string(d).unwrap().len())
         .sum();
     println!("definition bytes as published (with titles): {published}");
-    // 4,845 and 4,983 when written; 5,398 and 5,561 with `memory` (spec 7.10, 553 bytes).
+    // 4,845 and 4,983 when written; 5,398 and 5,561 with `memory` (spec 7.10, 553 bytes);
+    // 5,399 and 5,562 with `read`'s `max_bytes` maximum at 512000 (#189).
     // Spec 13.3 says 4,472 for the six read tools and the token-efficiency document 4,616;
     // the difference is the stated deviations.
     assert!(total <= 5_450, "definitions grew to {total} bytes");

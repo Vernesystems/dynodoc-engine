@@ -14,6 +14,7 @@
 //! wrap this in [`crate::governance`].
 
 use engine_shared::{EventPayload, NodeId, NodeType};
+use serde_json::Value;
 
 use crate::materializer::{DocumentState, MaterializedNode};
 
@@ -70,6 +71,9 @@ pub enum OpError {
     InvalidWrappedOp(String),
     #[error("invalid discussion: {0}")]
     InvalidDiscussion(String),
+    /// An expression field names an empty variable, `${}` (#159).
+    #[error("{0} names an empty variable: write ${{name}}")]
+    EmptyVariableReference(String),
     /// Sealed authorship is appended by the merge itself, never submitted as an op.
     #[error("ChangeAttributed is recorded by the server at merge and cannot be submitted")]
     ServerOnly,
@@ -92,14 +96,20 @@ pub fn validate_op(state: &DocumentState, op: &EventPayload) -> Result<(), OpErr
             node_type,
             parent_id,
             var_name,
+            fields,
             ..
-        } => validate_node_created(
-            state,
-            node_id,
-            *node_type,
-            parent_id.as_ref(),
-            var_name.as_deref(),
-        ),
+        } => {
+            for field in crate::integrity::EXPRESSION_FIELDS {
+                check_expression(field, &fields[field])?;
+            }
+            validate_node_created(
+                state,
+                node_id,
+                *node_type,
+                parent_id.as_ref(),
+                var_name.as_deref(),
+            )
+        }
 
         EventPayload::FieldEdited {
             node_id,
@@ -119,6 +129,9 @@ pub fn validate_op(state: &DocumentState, op: &EventPayload) -> Result<(), OpErr
                 }
             } else {
                 require_live(state, node_id)?;
+                if crate::integrity::EXPRESSION_FIELDS.contains(&field.as_str()) {
+                    check_expression(field, value)?;
+                }
             }
             Ok(())
         }
@@ -266,6 +279,17 @@ fn is_content_op(op: &EventPayload) -> bool {
             | EventPayload::ChoiceRemoved { .. }
             | EventPayload::CommentAdded { .. }
     )
+}
+
+/// Refuse a written expression that names an empty variable. Only writes check this:
+/// replay and integrity accept stored expressions as they are.
+fn check_expression(field: &str, value: &Value) -> Result<(), OpError> {
+    match value.as_str() {
+        Some(text) if crate::integrity::has_empty_var_ref(text) => {
+            Err(OpError::EmptyVariableReference(field.into()))
+        }
+        _ => Ok(()),
+    }
 }
 
 fn validate_node_created(
@@ -1027,5 +1051,43 @@ mod tests {
             validate_op(&s, &move_item_to_root),
             Err(OpError::InvalidRoot("item".into()))
         );
+    }
+    #[test]
+    fn written_expressions_refuse_an_empty_variable() {
+        // `${}` parsed as a variable with no name (#159). Writes refuse it; a stored one
+        // still replays and passes integrity as before.
+        let mut s = DocumentState::default();
+        let mut item = n("01I", NodeType::Item, None, Some("age"));
+        item.node_type = "form".into();
+        s.nodes.insert(item.id.clone(), item);
+        let edit = |field: &str, text: &str| EventPayload::FieldEdited {
+            node_id: NodeId("01I".into()),
+            field: field.into(),
+            value: json!(text),
+        };
+        for text in ["${} > 1", "${ } > 1", "${age} > ${	}"] {
+            assert_eq!(
+                validate_op(&s, &edit("relevance", text)),
+                Err(OpError::EmptyVariableReference("relevance".into())),
+                "{text}"
+            );
+        }
+        validate_op(&s, &edit("relevance", "${age} > 1")).unwrap();
+        validate_op(&s, &edit("relevance", "${oops")).unwrap();
+        // Not an expression field: label text may say anything.
+        validate_op(&s, &edit("label", "${}")).unwrap();
+        let create = |fields: serde_json::Value| EventPayload::NodeCreated {
+            node_id: NodeId("01J".into()),
+            node_type: NodeType::Item,
+            parent_id: Some(NodeId("01I".into())),
+            pos: "a1".into(),
+            fields,
+            var_name: None,
+        };
+        assert_eq!(
+            validate_op(&s, &create(json!({"constraint": "${} = 1"}))),
+            Err(OpError::EmptyVariableReference("constraint".into()))
+        );
+        validate_op(&s, &create(json!({"constraint": ". = 1"}))).unwrap();
     }
 }

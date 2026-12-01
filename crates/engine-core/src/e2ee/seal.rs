@@ -5,15 +5,15 @@
 //!
 //! Without `persistence` (the WebAssembly engine) only the keyless half builds: [`Header`],
 //! [`address`], [`validate`], [`references`] and [`aad`]; browsers seal and open with Web Crypto.
-#[cfg(feature = "persistence")]
+#[cfg(feature = "local")]
 use super::keys;
 use super::{lp, sha256, Error};
 use crate::shared_checkpoint::Address;
-#[cfg(feature = "persistence")]
+#[cfg(feature = "local")]
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
-#[cfg(feature = "persistence")]
+#[cfg(feature = "local")]
 use serde_json::{json, Value};
-#[cfg(feature = "persistence")]
+#[cfg(feature = "local")]
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
@@ -79,7 +79,7 @@ impl Kind {
         }
     }
     /// The plaintext body key: node fields are `fields`, everything else `value`.
-    #[cfg(feature = "persistence")]
+    #[cfg(feature = "local")]
     fn body_key(self) -> &'static str {
         if self == Self::NodeFields {
             "fields"
@@ -190,7 +190,7 @@ fn padded_len_ok(len: usize) -> bool {
     BUCKETS.contains(&len) || len > *BUCKETS.last().unwrap_or(&65536)
 }
 
-#[cfg(feature = "persistence")]
+#[cfg(feature = "local")]
 fn padded_len(framed: usize) -> usize {
     BUCKETS
         .iter()
@@ -244,14 +244,14 @@ pub fn aad(ctx: &Context<'_>, refs: &[[u8; 32]]) -> Vec<u8> {
 }
 
 /// The 76-byte per-object key block: AEAD key, nonce, commitment key.
-#[cfg(feature = "persistence")]
+#[cfg(feature = "local")]
 pub struct KeyBlock {
     pub key: keys::Key,
     pub nonce: [u8; 12],
     pub commit_key: keys::Key,
 }
 
-#[cfg(feature = "persistence")]
+#[cfg(feature = "local")]
 pub fn key_block(key: &keys::Key, salt: &[u8; 32]) -> Result<KeyBlock, Error> {
     let mut okm = [0u8; 76];
     keys::hkdf(key.as_bytes(), salt, &[KEY_BLOCK_INFO, &[SUITE]], &mut okm)?;
@@ -266,7 +266,7 @@ pub fn key_block(key: &keys::Key, salt: &[u8; 32]) -> Result<KeyBlock, Error> {
     Ok(block)
 }
 
-#[cfg(feature = "persistence")]
+#[cfg(feature = "local")]
 pub fn commitment(commit_key: &keys::Key, aad: &[u8]) -> [u8; 16] {
     let tag = ring::hmac::sign(
         &ring::hmac::Key::new(ring::hmac::HMAC_SHA256, commit_key.as_bytes()),
@@ -279,20 +279,20 @@ pub fn commitment(commit_key: &keys::Key, aad: &[u8]) -> [u8; 16] {
 
 /// The canonical plaintext body `{"cid":..,"fields"|"value":..,"v":1}` with the keyed
 /// identifier of the content inside, so the service never sees it (design 9.2).
-#[cfg(feature = "persistence")]
+#[cfg(feature = "local")]
 pub fn body(cid_key: &keys::Key, kind: Kind, content: &Value) -> Vec<u8> {
-    let canonical = crate::log::canonical_json(content);
+    let canonical = crate::hashing::canonical_json(content);
     let cid = keys::cid(cid_key, kind as u8, &canonical);
     let mut body = serde_json::Map::new();
     body.insert("cid".into(), json!(super::hex(&cid)));
     body.insert(kind.body_key().into(), content.clone());
     body.insert("v".into(), json!(1));
-    crate::log::canonical_json(&Value::Object(body))
+    crate::hashing::canonical_json(&Value::Object(body))
 }
 
 /// Seal `content` for `ctx` under `key` (K_doc, K_meta or an explicit document root) with a
 /// fresh random salt. `refs` are child addresses; they stay in the clear, sorted.
-#[cfg(feature = "persistence")]
+#[cfg(feature = "local")]
 pub fn seal(
     key: &keys::Key,
     key_id: [u8; 8],
@@ -314,7 +314,7 @@ pub fn seal(
 
 /// [`seal`] with a caller-chosen salt, for published test vectors only: a repeated salt
 /// under one key repeats the AES-GCM key and nonce.
-#[cfg(feature = "persistence")]
+#[cfg(feature = "local")]
 pub fn seal_with_salt(
     key: &keys::Key,
     key_id: [u8; 8],
@@ -375,7 +375,7 @@ pub fn seal_with_salt(
 
 /// Open an object at `ctx` with the epoch key whose identifier is `key_id`: commitment first, then AES-256-GCM, then the frame, padding,
 /// body shape and the keyed identifier. Returns the content (`fields` or `value`).
-#[cfg(feature = "persistence")]
+#[cfg(feature = "local")]
 pub fn open(
     key: &keys::Key,
     key_id: [u8; 8],

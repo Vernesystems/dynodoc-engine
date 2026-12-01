@@ -10,12 +10,10 @@ publish = false
 description = "dynodoc engine core: event log, hash chain, materialization, merge."
 
 [features]
-# The event log, snapshots, repositories and every other module that touches PostgreSQL,
-# SQLite, files, a runtime or a random source. Without it only the pure modules build, for
-# the WebAssembly engine (`crates/engine-wasm`, decision 036).
-default = ["persistence"]
-persistence = [
-    "engine-shared/db",
+# The local project repository (SQLite), relocation, lineage, transparency, encrypted
+# projects and Office reading, with files, a runtime and a random source but without the
+# PostgreSQL driver: what a local-first or desktop consumer needs.
+local = [
     "dep:sqlx",
     "dep:ring",
     "dep:ulid",
@@ -31,6 +29,11 @@ persistence = [
     "dep:vsss-rs",
     "dep:getrandom",
 ]
+# Everything on PostgreSQL: the event log, snapshots, projections, at-rest storage and the
+# server authority. Without `local` or `persistence` only the pure modules build, for the
+# WebAssembly engine (`crates/engine-wasm`, decision 036).
+default = ["persistence"]
+persistence = ["local", "engine-shared/db", "sqlx/postgres"]
 # Network key providers for at-rest encryption: Vault Transit, AWS KMS, Google Cloud KMS and
 # Azure Key Vault over their REST APIs (decision 041).
 kms = ["persistence", "dep:reqwest"]
@@ -58,7 +61,8 @@ similar = "=3.2.0"
 # SHA-256 for the pure modules: pure Rust, so it also builds for wasm32 (ring needs a C
 # toolchain there). Already in the build graph through sqlx.
 sha2 = { workspace = true }
-sqlx = { workspace = true, features = ["sqlite"], optional = true }
+# Not `workspace = true`: that always carries `postgres`, which only `persistence` turns on.
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio-rustls", "sqlite", "macros", "migrate", "uuid", "chrono", "json"], optional = true }
 ring = { workspace = true, optional = true }
 ulid = { workspace = true, optional = true }
 anyhow = { workspace = true, optional = true }

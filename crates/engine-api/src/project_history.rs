@@ -80,6 +80,7 @@ pub fn router() -> Router<AppState> {
             get(object),
         )
         .route("/projects/{id}/history/log", get(log))
+        .route("/projects/{id}/nodes/{node}/lineage", get(lineage))
         .route("/projects/{id}/history/compare", get(compare))
         .route("/projects/{id}/history/compare/file", get(compare_file))
         .route("/projects/{id}/history/refs", get(refs).post(advance))
@@ -278,6 +279,112 @@ async fn commit(
     authorize(&mut tx, &auth, id, &stored.scope, false).await?;
     tx.commit().await?;
     Ok(Json(json!(stored.signed)))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LineageQuery {
+    pub document: Uuid,
+    pub head: Address,
+}
+
+/// Published commits and states as the input of a lineage walk; every commit read is
+/// authorized against the caller's scope, as the log does.
+struct PublishedHistory<'a, 'b> {
+    tx: &'a mut sqlx::Transaction<'b, sqlx::Postgres>,
+    auth: &'a AuthContext,
+    project: Uuid,
+}
+
+impl relocation::History for PublishedHistory<'_, '_> {
+    async fn commit(&mut self, address: &Address) -> Result<Commit, RepoError> {
+        let row: Option<(Vec<u8>, Vec<Uuid>)> = sqlx::query_as(
+            "select body, scope from project_published_commit where project_id=$1 and address=$2",
+        )
+        .bind(self.project)
+        .bind(address.as_str())
+        .fetch_optional(&mut **self.tx)
+        .await
+        .map_err(|_| RepoError::Invalid("database read error"))?;
+        let (body, scope) = row.ok_or_else(|| RepoError::Missing(address.clone()))?;
+        authorize(self.tx, self.auth, self.project, &scope, false)
+            .await
+            .map_err(|_| RepoError::Invalid("unauthorized commit scope"))?;
+        let signed: SignedCommit = serde_json::from_slice(&body)
+            .map_err(|_| RepoError::Invalid("stored commit encoding"))?;
+        Ok(signed.commit)
+    }
+
+    async fn state(
+        &mut self,
+        document: DocumentId,
+        at: &Address,
+    ) -> Result<engine_core::materializer::DocumentState, RepoError> {
+        let mut store = PublishedStore {
+            db: self.tx,
+            project: self.project,
+            state_root: at.clone(),
+            budget: READ_LIMIT,
+            prefetched: BTreeMap::new(),
+        };
+        Ok(typed::read_state(&mut store, document, at, READ_LIMIT, Default::default()).await?)
+    }
+}
+
+#[utoipa::path(
+    get,
+    operation_id = "project_node_lineage",
+    path = "/projects/{id}/nodes/{node}/lineage",
+    tag = "project history",
+    params(
+        ("id" = Uuid, Path, description = "Project"),
+        ("node" = String, Path, description = "Node id in `document` at `head`"),
+        ("document" = Uuid, Query, description = "The document holding the node at `head`"),
+        ("head" = String, Query, description = "Published commit address to walk back from by first parents")
+    ),
+    security(
+        ("paseto" = []),
+        ("device_session" = ["history:read"])
+    ),
+    responses(
+        (status = 200, description = "Relocation steps, newest first: each names the commit, the record and the document and node the node came from. Derived ids are recomputed from the parent states (decision 044)", body = Value),
+        (status = 400, description = "Bad request or a limit reached"),
+        (status = 401, description = "Authentication required"),
+        (status = 403, description = "Membership or commit scope access denied"),
+        (status = 404, description = "Project or commit not found")
+    )
+)]
+async fn lineage(
+    State(state): State<AppState>,
+    auth: ProjectAuth<HistoryRead>,
+    Path((id, node)): Path<(Uuid, String)>,
+    Query(query): Query<LineageQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let mut tx = start(&state, &auth).await?;
+    member(&mut tx, &auth, id).await?;
+    let steps = {
+        let mut history = PublishedHistory {
+            tx: &mut tx,
+            auth: &auth,
+            project: id,
+        };
+        relocation::lineage(
+            &mut history,
+            &query.head,
+            DocumentId(query.document),
+            &engine_shared::NodeId(node),
+        )
+        .await
+    };
+    let steps = match steps {
+        Ok(steps) => steps,
+        Err(RepoError::Invalid("unauthorized commit scope")) => return Err(ApiError::Forbidden),
+        Err(RepoError::Missing(_)) => return Err(ApiError::NotFound),
+        Err(RepoError::Limit(msg) | RepoError::Invalid(msg)) => return Err(bad(msg)),
+        Err(other) => return Err(chain_error(other)),
+    };
+    tx.commit().await?;
+    Ok(Json(json!({ "steps": steps })))
 }
 
 #[derive(Debug, Deserialize)]
@@ -2180,6 +2287,7 @@ async fn release(
         receipts,
         acknowledge,
         log,
+        lineage,
         compare,
         compare_file
     ),

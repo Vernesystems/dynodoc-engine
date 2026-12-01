@@ -2,6 +2,12 @@
 
 Proposal, 30 October 2026. This is not an implemented wire contract.
 
+Update, 1 December 2026: the checking, mapping and suggestion rules below are
+implemented as the pure module `engine_core::anchor`, with vectors in
+`conformance-v1.json`. Nothing stores or serves anchors yet: the event contract, API
+and editor support remain open. Inline nodes are not supported, so a container with a
+hard break, image or equation keeps node-level comments.
+
 ## Choice
 
 Use a checked range inside one stable node. Keep comments at node level when a

@@ -176,6 +176,9 @@
 //!     their text as physical lines; the notes line is written only when notes are not empty.
 //!     A read never returns half a block; a block that alone exceeds `max_bytes` is
 //!     `limit_exceeded field=max_bytes`, not an empty page with a cursor that never advances.
+//!     The read tools accept `max_bytes` up to 512,000 (`budget::READ_MAX_MAX_BYTES`, the
+//!     other tools 64,000), so one block at the 100,000-character write limit, even in
+//!     four-byte characters, can always be read whole (#189).
 //! 14. `find` reports one hit per match, document order, the hits of one block in a row (that
 //!     order is the later `nth`). `total` stops at 10,000 scanned matches (`total=10000+`).
 //!     Hits in sheets read `REF!C14` with the sheet ref, in lists `ref.N`, in tables

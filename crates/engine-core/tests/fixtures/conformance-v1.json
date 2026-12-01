@@ -1,0 +1,531 @@
+{
+  "schema": "dynodoc.engine.conformance.v1",
+  "description": "Independent Python hashlib/struct vectors (gen_conformance_vectors.py); never regenerate to hide codec drift.",
+  "canonical_json": [
+    {
+      "name": "scalars",
+      "input": {
+        "t": true,
+        "f": false,
+        "n": null,
+        "i": 0,
+        "neg": -42,
+        "big": 18446744073709551615
+      },
+      "canonical": "{\"big\":18446744073709551615,\"f\":false,\"i\":0,\"n\":null,\"neg\":-42,\"t\":true}",
+      "fingerprint": "82e18675132d0b644954be1bac725dbea9ef1fc3e7438855efd80715442fdffd"
+    },
+    {
+      "name": "empty containers",
+      "input": {
+        "o": {},
+        "a": [],
+        "s": ""
+      },
+      "canonical": "{\"a\":[],\"o\":{},\"s\":\"\"}",
+      "fingerprint": "c127f9b3c6f4233b3976f8e2d54486ab15f9a46cfa50fc14ae6d0787d1ac2917"
+    },
+    {
+      "name": "nested keys sort at every level",
+      "input": {
+        "b": [
+          1,
+          {
+            "z": null,
+            "a": "x"
+          }
+        ],
+        "a": {
+          "d": 1,
+          "c": [
+            {
+              "y": 2,
+              "x": 1
+            }
+          ]
+        }
+      },
+      "canonical": "{\"a\":{\"c\":[{\"x\":1,\"y\":2}],\"d\":1},\"b\":[1,{\"a\":\"x\",\"z\":null}]}",
+      "fingerprint": "2c54d6ba1717b5cb3c4128ce0476f373ef8647424711564b9dcfbca2d86f67cf"
+    },
+    {
+      "name": "escapes",
+      "input": {
+        "s": "\u0000\u001f\"\\/\b\f\n\r\t"
+      },
+      "canonical": "{\"s\":\"\\u0000\\u001f\\\"\\\\/\\b\\f\\n\\r\\t\"}",
+      "fingerprint": "1da3337f989ef0600914be40d9d205a35987bc7d1aefe8bd8074ee68ae209b83"
+    },
+    {
+      "name": "keys by code point, not UTF-16",
+      "input": {
+        "😀": 1,
+        "～": 2,
+        "a": 3,
+        "Z": 4
+      },
+      "canonical": "{\"Z\":4,\"a\":3,\"～\":2,\"😀\":1}",
+      "fingerprint": "0268ac4a2cc8e0ff06a1521e86cd1ec066e4cc20a84d185d73f7c4572e638540"
+    },
+    {
+      "name": "non-ASCII text stays UTF-8",
+      "input": {
+        "text": "বাংলা é 👩🏽‍🔬 العربية"
+      },
+      "canonical": "{\"text\":\"বাংলা é 👩🏽‍🔬 العربية\"}",
+      "fingerprint": "b727f78a7bb763b5200a58b431e181d390894ee9a18fc5d75183107beef5f7c3"
+    },
+    {
+      "name": "rich-text paragraph",
+      "input": {
+        "type": "paragraph",
+        "content": [
+          {
+            "type": "text",
+            "text": "Hello ",
+            "marks": [
+              {
+                "type": "bold"
+              }
+            ]
+          },
+          {
+            "type": "hardBreak"
+          }
+        ]
+      },
+      "canonical": "{\"content\":[{\"marks\":[{\"type\":\"bold\"}],\"text\":\"Hello \",\"type\":\"text\"},{\"type\":\"hardBreak\"}],\"type\":\"paragraph\"}",
+      "fingerprint": "bf73741123e146fdd5888bdf07563ddc52d5944765c45b39b2fc02d5df6b943f"
+    }
+  ],
+  "event_chain": [
+    {
+      "event_type": "NodeCreated",
+      "target_node_id": "01JA0000000000000000000001",
+      "payload": {
+        "node_id": "01JA0000000000000000000001",
+        "node_type": "form",
+        "parent_id": null,
+        "pos": "a0",
+        "fields": {
+          "title": "Conformance"
+        }
+      },
+      "actor_id": "0000000a-0000-4000-8000-00000000a001",
+      "canonical_payload": "{\"fields\":{\"title\":\"Conformance\"},\"node_id\":\"01JA0000000000000000000001\",\"node_type\":\"form\",\"parent_id\":null,\"pos\":\"a0\"}",
+      "prev_chain_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "content_hash": "e9a28101a4176e43106da6bfbeee8ba0afc7c40a0f7d977154cf340bd7f8bbfb",
+      "chain_hash": "5307e07718b158d0b4792511c766662437a41888923148e37ab8a6c71ba52791"
+    },
+    {
+      "event_type": "FieldEdited",
+      "target_node_id": "01JA0000000000000000000001",
+      "payload": {
+        "node_id": "01JA0000000000000000000001",
+        "field": "title",
+        "value": "Conformance – v1"
+      },
+      "actor_id": "0000000a-0000-4000-8000-00000000a001",
+      "canonical_payload": "{\"field\":\"title\",\"node_id\":\"01JA0000000000000000000001\",\"value\":\"Conformance – v1\"}",
+      "prev_chain_hash": "5307e07718b158d0b4792511c766662437a41888923148e37ab8a6c71ba52791",
+      "content_hash": "284c52a9af3ea1a7200a96d3ed0e7cf645e1e075448542795369c83ae22bc0aa",
+      "chain_hash": "3af460204772cb80321d99b0374623c6da1e0b9b882930a5c76776d464147396"
+    },
+    {
+      "event_type": "CommentAdded",
+      "target_node_id": null,
+      "payload": {
+        "body": "যাচাই",
+        "node_id": null
+      },
+      "actor_id": "0000000a-0000-4000-8000-00000000a002",
+      "canonical_payload": "{\"body\":\"যাচাই\",\"node_id\":null}",
+      "prev_chain_hash": "3af460204772cb80321d99b0374623c6da1e0b9b882930a5c76776d464147396",
+      "content_hash": "efb4b55f51a2354d9214907e323ff5a62a5015fc0cca61a13c41cf8f91c2c0ea",
+      "chain_hash": "b5ff665cb6188724d4b60af17093e3031a2dc335ab7823f21fd22eedda16e238"
+    }
+  ],
+  "merkle_root": [
+    {
+      "name": "empty",
+      "nodes": [],
+      "root": "0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "name": "one node",
+      "nodes": [
+        {
+          "id": "01JA0000000000000000000001",
+          "parent_id": null,
+          "type": "form",
+          "pos": "a0",
+          "current_fields": {
+            "title": "Doc"
+          },
+          "var_name": null,
+          "deleted": false
+        }
+      ],
+      "root": "d9e887463dd25dc788d8b62a4bd145d7e33a3a5a70e7e0a0e28985484646b6a9"
+    },
+    {
+      "name": "two nodes",
+      "nodes": [
+        {
+          "id": "01JA0000000000000000000001",
+          "parent_id": null,
+          "type": "form",
+          "pos": "a0",
+          "current_fields": {
+            "title": "Doc"
+          },
+          "var_name": null,
+          "deleted": false
+        },
+        {
+          "id": "01JA0000000000000000000002",
+          "parent_id": "01JA0000000000000000000001",
+          "type": "paragraph",
+          "pos": "a0",
+          "current_fields": {
+            "content": {
+              "type": "paragraph"
+            }
+          },
+          "var_name": null,
+          "deleted": false
+        }
+      ],
+      "root": "60fc3f4fac410f85cb84a8f84fd9b3bb2c5f653379a2bf931aa02734d3da0bce"
+    },
+    {
+      "name": "three nodes, odd level, one tombstone, given out of id order",
+      "nodes": [
+        {
+          "id": "01JA0000000000000000000003",
+          "parent_id": "01JA0000000000000000000001",
+          "type": "paragraph",
+          "pos": "a1",
+          "current_fields": {
+            "content": "x"
+          },
+          "var_name": null,
+          "deleted": true
+        },
+        {
+          "id": "01JA0000000000000000000001",
+          "parent_id": null,
+          "type": "form",
+          "pos": "a0",
+          "current_fields": {
+            "title": "Doc"
+          },
+          "var_name": null,
+          "deleted": false
+        },
+        {
+          "id": "01JA0000000000000000000002",
+          "parent_id": "01JA0000000000000000000001",
+          "type": "paragraph",
+          "pos": "a0",
+          "current_fields": {
+            "content": "বাংলা"
+          },
+          "var_name": "intro",
+          "deleted": false
+        }
+      ],
+      "root": "6054cc146472972eb0d2a4f3021fcccc317374623e6678e7a01054c515e3cb5b"
+    }
+  ],
+  "range_anchor": [
+    {
+      "name": "insert before",
+      "ops": [
+        {
+          "kind": "retain",
+          "count": 6
+        },
+        {
+          "kind": "insert",
+          "text": "big ",
+          "style": 0
+        },
+        {
+          "kind": "retain",
+          "count": 5
+        }
+      ],
+      "start": 6,
+      "end": 11,
+      "mapped": [
+        10,
+        15
+      ]
+    },
+    {
+      "name": "insert at the start boundary",
+      "ops": [
+        {
+          "kind": "retain",
+          "count": 6
+        },
+        {
+          "kind": "insert",
+          "text": "X",
+          "style": 0
+        },
+        {
+          "kind": "retain",
+          "count": 5
+        }
+      ],
+      "start": 6,
+      "end": 11,
+      "mapped": [
+        7,
+        12
+      ]
+    },
+    {
+      "name": "insert at the end boundary",
+      "ops": [
+        {
+          "kind": "retain",
+          "count": 11
+        },
+        {
+          "kind": "insert",
+          "text": "!",
+          "style": 0
+        }
+      ],
+      "start": 6,
+      "end": 11,
+      "mapped": [
+        6,
+        11
+      ]
+    },
+    {
+      "name": "insert strictly inside",
+      "ops": [
+        {
+          "kind": "retain",
+          "count": 8
+        },
+        {
+          "kind": "insert",
+          "text": "-",
+          "style": 0
+        },
+        {
+          "kind": "retain",
+          "count": 3
+        }
+      ],
+      "start": 6,
+      "end": 11,
+      "mapped": [
+        6,
+        12
+      ]
+    },
+    {
+      "name": "delete before",
+      "ops": [
+        {
+          "kind": "delete",
+          "count": 6
+        },
+        {
+          "kind": "retain",
+          "count": 5
+        }
+      ],
+      "start": 6,
+      "end": 11,
+      "mapped": [
+        0,
+        5
+      ]
+    },
+    {
+      "name": "delete overlapping the start",
+      "ops": [
+        {
+          "kind": "retain",
+          "count": 5
+        },
+        {
+          "kind": "delete",
+          "count": 2
+        },
+        {
+          "kind": "retain",
+          "count": 4
+        }
+      ],
+      "start": 6,
+      "end": 11,
+      "mapped": null
+    },
+    {
+      "name": "delete inside",
+      "ops": [
+        {
+          "kind": "retain",
+          "count": 7
+        },
+        {
+          "kind": "delete",
+          "count": 2
+        },
+        {
+          "kind": "retain",
+          "count": 2
+        }
+      ],
+      "start": 6,
+      "end": 11,
+      "mapped": null
+    },
+    {
+      "name": "delete after the end",
+      "ops": [
+        {
+          "kind": "retain",
+          "count": 11
+        },
+        {
+          "kind": "delete",
+          "count": 0
+        }
+      ],
+      "start": 6,
+      "end": 8,
+      "mapped": [
+        6,
+        8
+      ]
+    },
+    {
+      "name": "delete adjacent after",
+      "ops": [
+        {
+          "kind": "retain",
+          "count": 8
+        },
+        {
+          "kind": "delete",
+          "count": 3
+        }
+      ],
+      "start": 6,
+      "end": 8,
+      "mapped": [
+        6,
+        8
+      ]
+    },
+    {
+      "name": "implicit retain after the last op",
+      "ops": [
+        {
+          "kind": "insert",
+          "text": "> ",
+          "style": 0
+        }
+      ],
+      "start": 6,
+      "end": 11,
+      "mapped": [
+        8,
+        13
+      ]
+    },
+    {
+      "name": "empty range, insert at it",
+      "ops": [
+        {
+          "kind": "retain",
+          "count": 1
+        },
+        {
+          "kind": "insert",
+          "text": "X",
+          "style": 0
+        },
+        {
+          "kind": "retain",
+          "count": 10
+        }
+      ],
+      "start": 1,
+      "end": 1,
+      "mapped": [
+        1,
+        1
+      ]
+    },
+    {
+      "name": "empty range, delete around it",
+      "ops": [
+        {
+          "kind": "delete",
+          "count": 2
+        },
+        {
+          "kind": "retain",
+          "count": 9
+        }
+      ],
+      "start": 1,
+      "end": 1,
+      "mapped": null
+    },
+    {
+      "name": "empty range, delete ending at it",
+      "ops": [
+        {
+          "kind": "delete",
+          "count": 1
+        },
+        {
+          "kind": "retain",
+          "count": 10
+        }
+      ],
+      "start": 1,
+      "end": 1,
+      "mapped": [
+        0,
+        0
+      ]
+    },
+    {
+      "name": "multi-byte inserts count scalars",
+      "ops": [
+        {
+          "kind": "retain",
+          "count": 6
+        },
+        {
+          "kind": "insert",
+          "text": "👩🏽‍🔬",
+          "style": 0
+        },
+        {
+          "kind": "retain",
+          "count": 5
+        }
+      ],
+      "start": 6,
+      "end": 11,
+      "mapped": [
+        10,
+        15
+      ]
+    }
+  ]
+}

@@ -23,7 +23,9 @@
 //! destination) is the service's check. Nothing here reads text: records hold
 //! ids, paths and state roots only.
 
-use super::{convergence::state_address, Commit, Error, FileEntry};
+use super::Error;
+#[cfg(feature = "local")]
+use super::{convergence::state_address, Commit, FileEntry};
 use crate::{
     materializer::{CommentState, DocumentState, MaterializedNode},
     shared_checkpoint::Address,
@@ -31,10 +33,13 @@ use crate::{
 use engine_shared::{DocumentId, NodeId};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+#[cfg(feature = "local")]
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 
 pub const MAX_RELOCATIONS: usize = 256;
 pub const MAX_NODES: usize = 10_000;
+#[cfg(feature = "local")]
 const MAX_ROOTS: usize = 256;
 const RELOCATION_DOMAIN: &[u8] = b"dynodoc.relocation\0v1\0";
 const DERIVE_DOMAIN: &[u8] = b"dynodoc.node-derive\0v1\0";
@@ -154,6 +159,7 @@ pub fn dest_id(relocation_id: &str, node: &NodeId) -> NodeId {
 }
 
 /// The shape rules of relocation records that need no states.
+#[cfg(feature = "local")]
 pub(crate) fn validate_records(commit: &Commit) -> Result<(), Error> {
     if commit.relocations.len() > MAX_RELOCATIONS {
         return Err(Error::Limit("relocations"));
@@ -376,6 +382,7 @@ pub fn apply(
 
 /// The documents (and their state roots in `files`) that applying `specs` reads:
 /// every source and every destination that already exists.
+#[cfg(feature = "local")]
 pub fn involved(files: &BTreeMap<String, FileEntry>, specs: &[Spec]) -> Vec<FileEntry> {
     let mut out: Vec<FileEntry> = Vec::new();
     for spec in specs {
@@ -393,6 +400,7 @@ pub fn involved(files: &BTreeMap<String, FileEntry>, specs: &[Spec]) -> Vec<File
 /// Apply relocations in order to `files` (a commit's file map), starting from the
 /// `states` of [`involved`] documents; returns the new file map, the records and
 /// the states to store. `paths` gives the path of each split's new document.
+#[cfg(feature = "local")]
 #[allow(clippy::type_complexity)]
 pub async fn plan_commit(
     files: &BTreeMap<String, FileEntry>,
@@ -494,6 +502,7 @@ pub async fn plan_commit(
 /// Re-apply a one-parent v4 commit's relocations to its parent's states and
 /// require exactly the commit's files and recorded states (R1 to R7; XD-C5 on any
 /// difference). The service runs the same check before accepting the commit.
+#[cfg(feature = "local")]
 pub async fn verify_commit(
     parent: &Commit,
     commit: &Commit,
@@ -521,6 +530,41 @@ pub async fn verify_commit(
     Ok(())
 }
 
+/// The nodes `record` carries: the live subtrees under its roots and, for a split, the
+/// source root whose derived copy becomes the new document's root.
+fn carried(record: &Relocation, source: &DocumentState) -> Result<BTreeSet<NodeId>, Error> {
+    let mut nodes = subtree(source, &record.from.roots)?;
+    if record.kind == Kind::Split {
+        nodes.insert(record.to.parent.clone());
+    }
+    Ok(nodes)
+}
+
+/// Lineage backwards (design 4.3): the source node that `node` in the destination was
+/// derived from by `record`, given the source state before it; `None` when `record` did not
+/// derive `node`. Ids are recomputed, never stored (decision 044).
+pub fn origin(
+    record: &Relocation,
+    source: &DocumentState,
+    node: &NodeId,
+) -> Result<Option<NodeId>, Error> {
+    Ok(carried(record, source)?
+        .into_iter()
+        .find(|s| dest_id(&record.id, s) == *node))
+}
+
+/// Lineage forwards: what `node` in the source state before `record` became in the
+/// destination, or `None` when `record` did not carry it.
+pub fn derived(
+    record: &Relocation,
+    source: &DocumentState,
+    node: &NodeId,
+) -> Result<Option<NodeId>, Error> {
+    Ok(carried(record, source)?
+        .contains(node)
+        .then(|| dest_id(&record.id, node)))
+}
+
 /// One step of a node's relocation history: it was `from` and became `to`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Step {
@@ -533,6 +577,7 @@ pub struct Step {
     pub to_node: NodeId,
 }
 
+#[cfg(feature = "local")]
 impl super::local::LocalRepository {
     /// Build (and store the states of) a one-parent v4 commit on `onto` that
     /// applies `specs` in order. Unsigned: `author_key` is filled by signing.
@@ -580,61 +625,93 @@ impl super::local::LocalRepository {
         document: DocumentId,
         node: &NodeId,
     ) -> Result<Vec<Step>, Error> {
-        let mut steps = Vec::new();
-        let (mut doc, mut current) = (document, node.clone());
-        let mut at = Some(head.clone());
-        let mut walked = 0;
-        while let Some(address) = at.take() {
-            walked += 1;
-            if walked > super::MAX_ANCESTORS {
-                return Err(Error::Limit("ancestor count"));
-            }
-            let commit = self.commit(&address).await?.commit;
-            at = commit.parents.first().cloned();
-            for r in commit.relocations.iter().rev() {
-                if r.to.document != doc {
-                    continue;
-                }
-                let Some(parent) = commit.parents.first() else {
-                    continue;
-                };
-                let parent = self.commit(parent).await?.commit;
-                let Some(entry) = parent
-                    .files
-                    .values()
-                    .find(|f| f.document == r.from.document)
-                else {
-                    continue;
-                };
-                let source = self.read_state(r.from.document, &entry.state).await?;
-                let mut candidates: Vec<NodeId> =
-                    subtree(&source, &r.from.roots)?.into_iter().collect();
-                if r.kind == Kind::Split {
-                    candidates.push(r.to.parent.clone());
-                }
-                if let Some(origin) = candidates
-                    .into_iter()
-                    .find(|s| dest_id(&r.id, s) == current)
-                {
-                    steps.push(Step {
-                        commit: address.clone(),
-                        relocation: r.id.clone(),
-                        kind: r.kind,
-                        from_document: r.from.document,
-                        from_node: origin.clone(),
-                        to_document: doc,
-                        to_node: current.clone(),
-                    });
-                    doc = r.from.document;
-                    current = origin;
-                }
-            }
-        }
-        Ok(steps)
+        lineage(&mut LocalHistory(self), head, document, node).await
     }
 }
 
-#[cfg(test)]
+/// What a lineage walk reads: commits and the states they name.
+#[cfg(feature = "local")]
+pub trait History {
+    fn commit(
+        &mut self,
+        address: &Address,
+    ) -> impl std::future::Future<Output = Result<Commit, Error>> + Send;
+    fn state(
+        &mut self,
+        document: DocumentId,
+        at: &Address,
+    ) -> impl std::future::Future<Output = Result<DocumentState, Error>> + Send;
+}
+
+#[cfg(feature = "local")]
+struct LocalHistory<'a>(&'a super::local::LocalRepository);
+
+#[cfg(feature = "local")]
+impl History for LocalHistory<'_> {
+    async fn commit(&mut self, address: &Address) -> Result<Commit, Error> {
+        Ok(self.0.commit(address).await?.commit)
+    }
+    async fn state(&mut self, document: DocumentId, at: &Address) -> Result<DocumentState, Error> {
+        self.0.read_state(document, at).await
+    }
+}
+
+/// The relocation history of `node` (in `document`) reachable from `head` by first
+/// parents, newest first. Each step recomputes the derived ids of one record from the
+/// source state of its commit's parent ([`origin`]); nothing is stored (decision 044).
+#[cfg(feature = "local")]
+pub async fn lineage(
+    history: &mut impl History,
+    head: &Address,
+    document: DocumentId,
+    node: &NodeId,
+) -> Result<Vec<Step>, Error> {
+    let mut steps = Vec::new();
+    let (mut doc, mut current) = (document, node.clone());
+    let mut at = Some(head.clone());
+    let mut walked = 0;
+    while let Some(address) = at.take() {
+        walked += 1;
+        if walked > super::MAX_ANCESTORS {
+            return Err(Error::Limit("ancestor count"));
+        }
+        let commit = history.commit(&address).await?;
+        at = commit.parents.first().cloned();
+        for r in commit.relocations.iter().rev() {
+            if r.to.document != doc {
+                continue;
+            }
+            let Some(parent) = commit.parents.first() else {
+                continue;
+            };
+            let parent = history.commit(parent).await?;
+            let Some(entry) = parent
+                .files
+                .values()
+                .find(|f| f.document == r.from.document)
+            else {
+                continue;
+            };
+            let source = history.state(r.from.document, &entry.state).await?;
+            if let Some(from) = origin(r, &source, &current)? {
+                steps.push(Step {
+                    commit: address.clone(),
+                    relocation: r.id.clone(),
+                    kind: r.kind,
+                    from_document: r.from.document,
+                    from_node: from.clone(),
+                    to_document: doc,
+                    to_node: current.clone(),
+                });
+                doc = r.from.document;
+                current = from;
+            }
+        }
+    }
+    Ok(steps)
+}
+
+#[cfg(all(test, feature = "local"))]
 mod tests {
     use super::*;
     use serde_json::json;
@@ -715,6 +792,48 @@ mod tests {
         // A copy keeps the source.
         let copy = apply(&spec(Kind::Copy, &["S2"], "B"), &source, Some(&dest)).unwrap();
         assert_eq!(copy.source.unwrap(), source);
+    }
+
+    #[test]
+    fn origin_and_derived_recompute_lineage_without_storage() {
+        let source = doc(&[
+            ("R", None, "form"),
+            ("S2", Some("R"), "section"),
+            ("n5", Some("S2"), "item"),
+            ("n6", Some("R"), "item"),
+        ]);
+        let s = spec(Kind::Move, &["S2"], "B");
+        let record = Relocation {
+            id: s.id(),
+            kind: s.kind,
+            from: s.from.clone(),
+            to: s.to.clone(),
+            count: 2,
+            source_state_after: None,
+            dest_state_after: crate::shared_checkpoint::Address::try_from("0".repeat(64)).unwrap(),
+        };
+        let n5 = NodeId("n5".into());
+        let moved = dest_id(&record.id, &n5);
+        assert_eq!(derived(&record, &source, &n5).unwrap(), Some(moved.clone()));
+        assert_eq!(origin(&record, &source, &moved).unwrap(), Some(n5));
+        // A node outside the subtree was not carried, and an unrelated id has no origin.
+        let n6 = NodeId("n6".into());
+        assert_eq!(derived(&record, &source, &n6).unwrap(), None);
+        assert_eq!(origin(&record, &source, &n6).unwrap(), None);
+        // A split also derives the new document's root from the source root.
+        let split = spec(Kind::Split, &["S2"], "R");
+        let record = Relocation {
+            id: split.id(),
+            kind: Kind::Split,
+            from: split.from.clone(),
+            to: split.to.clone(),
+            ..record
+        };
+        let root = NodeId("R".into());
+        assert_eq!(
+            origin(&record, &source, &dest_id(&record.id, &root)).unwrap(),
+            Some(root)
+        );
     }
 
     #[test]

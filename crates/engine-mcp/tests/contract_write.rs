@@ -32,15 +32,24 @@ fn args(value: Value) -> serde_json::Map<String, Value> {
 // --- the default profile did not change ----------------------------------------------------------
 
 #[test]
+fn the_response_cap_is_the_read_cap() {
+    assert_eq!(
+        engine_mcp::backend::READ_MAX_BYTES,
+        engine_agent::budget::READ_MAX_MAX_BYTES
+    );
+}
+
+#[test]
 fn the_read_only_profile_is_the_default_and_byte_for_byte_what_it_was() {
     // The file was written from the published definitions before the write tools existed.
     let before: Vec<Value> =
         serde_json::from_str(include_str!("golden/read_only_tools.json")).unwrap();
     let now = Profile::read_only().definitions();
     let as_text = |v: &Vec<Value>| serde_json::to_string(v).unwrap();
-    // Decision 026 added one read tool, `memory` (spec 7.10), after the six; they are unchanged.
+    // Decision 026 added one read tool, `memory` (spec 7.10), after the six; they are unchanged
+    // except `read`'s `max_bytes`, raised to 512,000 for one block at the write limit (#189).
     assert_eq!(as_text(&now[..6].to_vec()), as_text(&before));
-    assert_eq!(as_text(&before).len(), 4_990);
+    assert_eq!(as_text(&before).len(), 4_991);
     assert_eq!(now[6]["name"], "memory");
     assert_eq!(now.len(), 7);
     let names: Vec<&str> = Profile::read_only()
@@ -284,9 +293,10 @@ fn the_full_profile_has_ten_tools_and_a_pinned_size() {
     // The default profile's six are 4,845 on this measure and 4,983 published, pinned by
     // `the_read_only_profile_is_the_default_and_byte_for_byte_what_it_was`. Decision 026
     // added `memory` (553) and `remember` (821): 8,396 and 8,580 before. Decision 038 added
-    // `what=proposals` and its `state` to `status` (269).
-    assert_eq!(counted_total, 10_039, "{sizes:?}");
-    assert_eq!(published_total, 10_275);
+    // `what=proposals` and its `state` to `status` (269). #189 raised `read`'s `max_bytes`
+    // maximum to 512000 (1).
+    assert_eq!(counted_total, 10_040, "{sizes:?}");
+    assert_eq!(published_total, 10_276);
 }
 
 // --- section 16: the transcript's write steps ------------------------------------------------------

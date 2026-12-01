@@ -150,3 +150,36 @@ fn a_tampered_event_breaks_the_chain_at_its_seq() {
     assert!(engine::verify_chain(&text(&tail), 3, &anchor).is_ok());
     assert!(engine::verify_chain(&text(&tail), 2, &anchor).is_err());
 }
+
+#[test]
+fn relocation_lineage_is_exposed() {
+    // A move of S2 (with n5) under B in another document: the derived id of n5 leads back.
+    let source = r#"{"nodes":{
+        "R":{"id":"R","parent_id":null,"type":"form","pos":"a0","current_fields":{},"var_name":null,"deleted":false},
+        "S2":{"id":"S2","parent_id":"R","type":"section","pos":"a1","current_fields":{},"var_name":null,"deleted":false},
+        "n5":{"id":"n5","parent_id":"S2","type":"item","pos":"a0","current_fields":{},"var_name":null,"deleted":false}}}"#;
+    let mut record = json!({
+        "id": "", "kind": "move",
+        "from": {"document": "00000000-0000-0000-0000-000000000001", "roots": ["S2"]},
+        "to": {"document": "00000000-0000-0000-0000-000000000002", "parent": "B", "position": "a3"},
+        "count": 2, "source_state_after": null, "dest_state_after": "0".repeat(64)
+    });
+    let spec = engine_core::repository::relocation::Spec {
+        kind: engine_core::repository::relocation::Kind::Move,
+        from: serde_json::from_value(record["from"].clone()).unwrap(),
+        to: serde_json::from_value(record["to"].clone()).unwrap(),
+    };
+    record["id"] = json!(spec.id());
+    let record = record.to_string();
+    let derived: Value =
+        serde_json::from_str(&engine::relocation_derived(&record, source, "n5").unwrap()).unwrap();
+    let derived = derived.as_str().unwrap().to_string();
+    assert_eq!(
+        engine::relocation_origin(&record, source, &derived).unwrap(),
+        "\"n5\""
+    );
+    assert_eq!(
+        engine::relocation_derived(&record, source, "R").unwrap(),
+        "null"
+    );
+}

@@ -462,3 +462,54 @@ fn spreadsheet_and_deck_previews_parse() {
     // The header always parses with the strict DCT grammar.
     assert!(parse_header(r.text.lines().next().unwrap()).is_ok());
 }
+
+#[test]
+fn one_block_at_the_write_limit_reads_whole_at_the_read_cap() {
+    // Writes take 100,000 characters a block; a read must return such a block whole (#189).
+    use engine_agent::budget::READ_MAX_MAX_BYTES;
+    use engine_agent::grammar::MAX_TEXT_SCALARS;
+    use engine_agent::read::{read, ReadOptions};
+    let d = fixtures::document();
+    let p = &d.ids["purpose"];
+    let text = "😀".repeat(MAX_TEXT_SCALARS);
+    assert_eq!(text.len(), 400_000);
+    let c = build(
+        &d.base,
+        json!([{"op": "set_text", "ref": rf(&d.base, p), "text": text}]),
+    );
+    let r = RefIndex::from_state(&c.after)
+        .ref_of(p)
+        .unwrap()
+        .to_string();
+    let at = |max: usize| {
+        read(
+            &d.base.meta,
+            &c.after,
+            &ReadOptions {
+                refs: vec![r.clone()],
+                max_bytes: Some(max),
+                ..ReadOptions::default()
+            },
+        )
+    };
+    let whole = at(READ_MAX_MAX_BYTES).unwrap();
+    assert!(whole.text.len() <= READ_MAX_MAX_BYTES);
+    assert!(whole.text.contains(&text));
+    assert_eq!(whole.data.items.len(), 1);
+    assert_eq!(whole.data.more, None);
+    // Below the block's size the read still refuses rather than return half a block.
+    assert!(matches!(
+        at(MAX_MAX_BYTES),
+        Err(AgentError::LimitExceeded {
+            field: "max_bytes",
+            ..
+        })
+    ));
+    assert!(matches!(
+        at(READ_MAX_MAX_BYTES + 1),
+        Err(AgentError::LimitExceeded {
+            field: "max_bytes",
+            ..
+        })
+    ));
+}

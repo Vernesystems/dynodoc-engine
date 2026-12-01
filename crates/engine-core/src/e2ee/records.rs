@@ -8,10 +8,10 @@
 //! Without `persistence` (the WebAssembly engine) signatures are not checked here: the host
 //! checks every Ed25519 signature with Web Crypto first and then runs these same rules through
 //! [`Log::append_presigned`] and [`verify_epochs_presigned`] (decision 041).
-#[cfg(feature = "persistence")]
+#[cfg(feature = "local")]
 use super::verify;
 use super::{canonical, hex, sha256, unhex, Error};
-#[cfg(feature = "persistence")]
+#[cfg(feature = "local")]
 use ring::signature::Ed25519KeyPair;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -53,14 +53,14 @@ impl Binding {
         unhex::<32>(&self.encryption_key, "encryption key")?;
         Ok([BINDING_LABEL, &canonical(self)?].concat())
     }
-    #[cfg(feature = "persistence")]
+    #[cfg(feature = "local")]
     pub fn sign(&self, key: &Ed25519KeyPair) -> Result<String, Error> {
         if super::public_hex(key) != self.signing_key {
             return Err(Error::Refused("binding names another signing key"));
         }
         Ok(super::sign(key, &self.message()?))
     }
-    #[cfg(feature = "persistence")]
+    #[cfg(feature = "local")]
     pub fn verify(&self, signature: &str) -> Result<(), Error> {
         verify(&self.signing_key, &self.message()?, signature)
     }
@@ -148,7 +148,7 @@ impl EpochRecord {
         self.validate()?;
         Ok(sha256(&[EPOCH_LABEL, &canonical(self)?]))
     }
-    #[cfg(feature = "persistence")]
+    #[cfg(feature = "local")]
     pub fn sign(&self, key: &Ed25519KeyPair) -> Result<String, Error> {
         if super::public_hex(key) != self.created_by_key {
             return Err(Error::Refused("record names another creator key"));
@@ -158,7 +158,7 @@ impl EpochRecord {
             &[EPOCH_SIGNATURE_LABEL, &self.hash()?].concat(),
         ))
     }
-    #[cfg(feature = "persistence")]
+    #[cfg(feature = "local")]
     pub fn verify(&self, signature: &str) -> Result<(), Error> {
         verify(
             &self.created_by_key,
@@ -233,7 +233,7 @@ impl Entry {
         }
         Ok(sha256(&[LOG_LABEL, &bytes]))
     }
-    #[cfg(feature = "persistence")]
+    #[cfg(feature = "local")]
     pub fn sign(self, key: &Ed25519KeyPair) -> Result<SignedEntry, Error> {
         if super::public_hex(key) != self.signer_key {
             return Err(Error::Refused("entry names another signer key"));
@@ -296,7 +296,7 @@ impl Log {
     }
 
     /// Verify and replay a whole log from genesis.
-    #[cfg(feature = "persistence")]
+    #[cfg(feature = "local")]
     pub fn replay(project: Uuid, entries: &[SignedEntry]) -> Result<Self, Error> {
         let mut log = Self::new(project);
         for entry in entries {
@@ -312,7 +312,7 @@ impl Log {
     }
 
     /// Verify one entry against this state (chain link, signature, authorization) and apply it.
-    #[cfg(feature = "persistence")]
+    #[cfg(feature = "local")]
     pub fn append(&mut self, signed: &SignedEntry) -> Result<[u8; 32], Error> {
         let hash = self.link(&signed.entry)?;
         verify(
@@ -523,7 +523,7 @@ impl Log {
 
 /// Verify an epoch record chain against a replayed log: consecutive epochs, links, each
 /// signed by a key that manages the project and announced by an `epoch_open` entry.
-#[cfg(feature = "persistence")]
+#[cfg(feature = "local")]
 pub fn verify_epochs(log: &Log, records: &[(EpochRecord, String)]) -> Result<(), Error> {
     for (record, signature) in records {
         record.verify(signature)?;

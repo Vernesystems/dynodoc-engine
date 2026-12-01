@@ -9,12 +9,16 @@
 //! (stages 14–16 and 21).
 //!
 //! Without the default `persistence` feature only the pure modules build: hashing, fold,
-//! operations, rich text, merge, integrity, expressions, governance and similarity. That
-//! set has no database, runtime, clock or random source and compiles to
-//! `wasm32-unknown-unknown` (`crates/engine-wasm`, decision 036).
+//! operations, rich text, range anchors, merge, integrity, expressions, governance and
+//! similarity. That set has no database, runtime, clock or random source and compiles to
+//! `wasm32-unknown-unknown` (`crates/engine-wasm`, decision 036). The `local` feature adds
+//! the SQLite project repository, relocation, transparency and encrypted projects without
+//! the PostgreSQL driver; `persistence` adds the PostgreSQL event log, snapshots and the
+//! server authority.
 
 #![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used))]
 
+pub mod anchor;
 #[cfg(feature = "persistence")]
 pub mod at_rest;
 #[cfg(feature = "persistence")]
@@ -34,7 +38,7 @@ pub mod materializer;
 pub mod merge_bench;
 pub mod merge_policy;
 // Server-side Office package reading for streaming import (decision 034); not in the pure build.
-#[cfg(feature = "persistence")]
+#[cfg(feature = "local")]
 pub mod ooxml;
 pub mod ops;
 #[cfg(feature = "persistence")]
@@ -47,6 +51,6 @@ pub mod similarity;
 pub mod snapshot;
 #[cfg(feature = "persistence")]
 pub mod snapshot_verification;
-#[cfg(feature = "persistence")]
+#[cfg(feature = "local")]
 pub mod transparency;
 pub mod workspace_merge;

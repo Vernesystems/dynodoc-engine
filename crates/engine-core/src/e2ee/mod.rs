@@ -22,17 +22,17 @@
 //! sealed commit fields. Browsers do the cryptography with Web Crypto around them (decision 041).
 
 pub mod commit;
-#[cfg(feature = "persistence")]
+#[cfg(feature = "local")]
 pub mod escrow;
 pub mod features;
-#[cfg(feature = "persistence")]
+#[cfg(feature = "local")]
 pub mod grant;
-#[cfg(feature = "persistence")]
+#[cfg(feature = "local")]
 pub mod keys;
 pub mod records;
-#[cfg(feature = "persistence")]
+#[cfg(feature = "local")]
 pub mod recovery;
-#[cfg(feature = "persistence")]
+#[cfg(feature = "local")]
 pub mod relay;
 pub mod seal;
 pub mod state;
@@ -105,7 +105,7 @@ pub(crate) fn canonical<T: serde::Serialize>(value: &T) -> Result<Vec<u8>, Error
     Ok(crate::hashing::canonical_json(&value))
 }
 
-#[cfg(feature = "persistence")]
+#[cfg(feature = "local")]
 pub(crate) fn random<const N: usize>() -> Result<[u8; N], Error> {
     use ring::rand::SecureRandom;
     let mut out = [0u8; N];
@@ -116,7 +116,7 @@ pub(crate) fn random<const N: usize>() -> Result<[u8; N], Error> {
 }
 
 /// Ed25519 verification of `message` under a lowercase-hex public key.
-#[cfg(feature = "persistence")]
+#[cfg(feature = "local")]
 pub(crate) fn verify(public_key: &str, message: &[u8], signature: &str) -> Result<(), Error> {
     let key = unhex::<32>(public_key, "signing key")?;
     let signature = unhex::<64>(signature, "signature")?;
@@ -125,12 +125,12 @@ pub(crate) fn verify(public_key: &str, message: &[u8], signature: &str) -> Resul
         .map_err(|_| Error::Signature)
 }
 
-#[cfg(feature = "persistence")]
+#[cfg(feature = "local")]
 pub(crate) fn sign(key: &ring::signature::Ed25519KeyPair, message: &[u8]) -> String {
     hex(key.sign(message).as_ref())
 }
 
-#[cfg(feature = "persistence")]
+#[cfg(feature = "local")]
 pub(crate) fn public_hex(key: &ring::signature::Ed25519KeyPair) -> String {
     use ring::signature::KeyPair;
     hex(key.public_key().as_ref())

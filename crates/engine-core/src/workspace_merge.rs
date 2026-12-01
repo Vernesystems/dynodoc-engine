@@ -145,7 +145,7 @@ pub fn merge_with_grouped_insertions(
 /// state/conflict behavior (and original insertion positions: grouping changes state
 /// addresses) without weakening checked event-plan callers.
 #[cfg_attr(
-    not(feature = "persistence"),
+    not(feature = "local"),
     allow(dead_code, reason = "used by repository convergence")
 )]
 pub(crate) fn merge_for_signed_v1(
@@ -207,7 +207,7 @@ pub fn merge_with_roles(
 /// The policy adapter for signed-v1 state convergence preserves that format's
 /// state semantics while continuing to evaluate policy strategies and evidence.
 #[cfg_attr(
-    not(feature = "persistence"),
+    not(feature = "local"),
     allow(dead_code, reason = "used by repository convergence")
 )]
 pub(crate) fn merge_for_signed_v1_with_registry(

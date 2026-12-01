@@ -2,6 +2,57 @@
 
 ## Unreleased
 
+## engine-v0.2.0 - 2026-12-01
+
+The first release under the [consumer contract](docs/CONSUMER-CONTRACT.md). Everything
+below down to `0.1.0` shipped since 2026-09-22; the `engine-v0.1.0` tag (`bb007d6`,
+2026-11-28) marked the engine-admin split without a changelog section of its own.
+
+### Versions, conformance vectors, pull requests #153 to #190 and backlog B1, B4, B9, B12 - 2026-12-01
+
+- Versioning policy and published wire vectors for other engines
+  (`docs/CONSUMER-CONTRACT.md`, `tests/fixtures/conformance-v1.json`).
+- `engine-core` feature `local`: the SQLite project repository, relocation, lineage,
+  transparency and encrypted projects without the PostgreSQL driver.
+  `persistence` = `local` + PostgreSQL. `cargo tree -e features,no-dev -p engine-core
+  --no-default-features --features local` shows no `sqlx-postgres`.
+- Range anchors (`engine_core::anchor`, docs/COMMENT-RANGE-ANCHOR-PROPOSAL.md): check a
+  scalar range against a node's content hash and quote, move it through verified
+  rich-text patches (boundary inserts stay outside; overlapping deletes and structural
+  edits leave it unresolved), and suggest a new range from the quote and context.
+  Pure, with vectors in `conformance-v1.json`. Ported from Asten's `asten-blocks`,
+  whose spans expand at boundaries and shrink at deletions instead. No event, API or
+  stored-format change: nothing records anchors yet.
+- Browser-assisted CLI login endpoints (#154) and operator CLI fixes (#153).
+- Dependencies: url 2.5.9 (#147), thiserror 2 (#149), getrandom 0.4.3 (#148),
+  zeroize 1.9.2 (#150).
+- Engine core: diff3-grapheme keeps text that starts with U+FFFC (#173), DOCX import
+  ignores tab-stop definitions (#174), SheetShift merges cells beyond `columns` (#175),
+  formula rewrites keep a reversed range's orientation (#185), the OOXML reader refuses
+  signed character references (#186).
+- API: export tokens map the nodes of the requested revision (#176); an empty or
+  over-long `Idempotency-Key` is a 400 (#177). `engine-admin openapi --out -` writes
+  to standard output (#187).
+- Agent protocol: fitting tries the complete response first (#178), half word
+  boundaries for whole-word find (#179), bounded `detail=text` for long changed runs
+  (#182) and large added blocks (#188), displayed titles and sheet names match (#183),
+  no `sum=inf` in the column profile (#184).
+- `.github/CODEOWNERS` removed (#190).
+- Agent `read` (`blocks`, `blocks:read`, `cells`, `slides`, MCP `read`) accepts
+  `max_bytes` up to 512,000, so one block at the 100,000-character write limit, even in
+  four-byte characters, is read whole (#189). Other tools keep 64,000. The MCP
+  backend's response cap follows the read cap; discovery reports `read_max_bytes`.
+- A written expression field (`relevance`, `constraint`, `calculation`,
+  `required_expression`) may not name an empty variable `${}` (#159). Replay and
+  integrity accept stored expressions unchanged.
+- Node lineage across documents (decision 044, backlog B4): pure
+  `relocation::origin`/`derived` (WebAssembly `relocationOrigin`/`relocationDerived`),
+  a `lineage` walk over any `History`, and `GET /projects/{id}/nodes/{node}/lineage`.
+  Recomputed from signed records and states; nothing stored, no migration.
+- The SSE test asserts that a write pushes its event (within 2 s, no polling) instead
+  of 100 ms of wall clock; it runs and blocks on every platform again.
+
+
 ### vsss-rs 6 for the escrow ceremony - 2026-11-29
 
 `vsss-rs` 5.4.0 to 6.0.1 (Dependabot #151), which removes `crypto-bigint` 0.5.5 and 0.6.1

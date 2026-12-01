@@ -170,9 +170,13 @@ pub struct BackendConfig {
     pub request_timeout: Duration,
     /// One tool call: obtaining a token, the request, a renewal and the retry.
     pub call_deadline: Duration,
-    /// Largest response body accepted. The server's own cap is 64,000 bytes for a read.
+    /// Largest response body accepted: [`READ_MAX_BYTES`], above every tool's `max_bytes`.
     pub max_response_bytes: usize,
 }
+
+/// The read tools' `max_bytes` cap, `engine_agent::budget::READ_MAX_MAX_BYTES` (#189); this
+/// crate does not link the agent engine, and a contract test checks the two agree.
+pub const READ_MAX_BYTES: usize = 512_000;
 
 impl BackendConfig {
     pub fn new(base: Url, project: Uuid) -> Self {
@@ -182,7 +186,7 @@ impl BackendConfig {
             connect_timeout: Duration::from_secs(10),
             request_timeout: Duration::from_secs(30),
             call_deadline: Duration::from_secs(75),
-            max_response_bytes: 256 * 1024,
+            max_response_bytes: READ_MAX_BYTES,
         }
     }
 }

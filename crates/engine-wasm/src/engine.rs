@@ -6,12 +6,12 @@ use engine_core::{
     e2ee, hashing,
     materializer::{apply_payload, DocumentState, Materializer},
     ops::validate_op,
-    repository::{device::Challenge, Commit},
+    repository::{device::Challenge, relocation, Commit},
     richtext,
     shared_checkpoint::{self, typed, Address, Limits, MemoryStore},
     workspace_merge,
 };
-use engine_shared::{DocumentId, Event, EventPayload};
+use engine_shared::{DocumentId, Event, EventPayload, NodeId};
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 
@@ -128,6 +128,20 @@ pub fn merge(base: &str, team: &str, draft: &str, resolutions: &str) -> Result<S
 /// Operations from one state to another.
 pub fn diff(from: &str, to: &str) -> Result<String, Error> {
     text(&workspace_merge::diff(&parse(from)?, &parse(to)?).map_err(engine)?)
+}
+
+/// Lineage through one relocation record (decision 044): the source node `node` (in the
+/// record's destination) was derived from, given the source state before the record, or
+/// `null`.
+pub fn relocation_origin(record: &str, source: &str, node: &str) -> Result<String, Error> {
+    let record: relocation::Relocation = parse(record)?;
+    text(&relocation::origin(&record, &parse(source)?, &NodeId(node.into())).map_err(engine)?)
+}
+
+/// What `node` (in the source state before the record) became in its destination, or `null`.
+pub fn relocation_derived(record: &str, source: &str, node: &str) -> Result<String, Error> {
+    let record: relocation::Relocation = parse(record)?;
+    text(&relocation::derived(&record, &parse(source)?, &NodeId(node.into())).map_err(engine)?)
 }
 
 /// Three-way merge of one rich-text value, `null` on overlap.

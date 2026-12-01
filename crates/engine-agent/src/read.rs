@@ -16,7 +16,7 @@ use serde::Serialize;
 
 use crate::a1::{column_name, A1Range, CellRef, MAX_RANGE_CELLS};
 use crate::budget::{
-    resolve_max_bytes, start_position, Unit, DEFAULT_MAX_BYTES, MAX_REFS, MAX_SLIDES,
+    resolve_read_max_bytes, start_position, Unit, DEFAULT_MAX_BYTES, MAX_REFS, MAX_SLIDES,
 };
 use crate::dct::{quote_counted, Tool};
 use crate::doc::{doc_blocks, find_heading, section_end, DocBlock};
@@ -176,7 +176,7 @@ pub fn read(
         return Err(AgentError::BadRequest { field: "selector" });
     }
     let ctl = Ctl {
-        max_bytes: resolve_max_bytes(opts.max_bytes, DEFAULT_MAX_BYTES)?,
+        max_bytes: resolve_read_max_bytes(opts.max_bytes, DEFAULT_MAX_BYTES)?,
         start: start_position(opts.cursor.as_deref(), file.rev)?.0,
         have: parse_have(&opts.have)?,
     };

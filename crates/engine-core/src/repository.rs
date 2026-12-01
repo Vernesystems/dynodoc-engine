@@ -4,62 +4,61 @@
 
 use crate::shared_checkpoint::{Address, Error as ObjectError};
 use engine_shared::DocumentId;
-#[cfg(feature = "persistence")]
+#[cfg(feature = "local")]
 use ring::signature::{self, Ed25519KeyPair, KeyPair};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-#[cfg(feature = "persistence")]
+#[cfg(feature = "local")]
 pub mod archive;
-#[cfg(feature = "persistence")]
+#[cfg(feature = "local")]
 pub mod attestation;
-#[cfg(feature = "persistence")]
+#[cfg(feature = "local")]
 pub mod authority_epoch;
-#[cfg(feature = "persistence")]
+#[cfg(feature = "local")]
 pub mod compare;
-#[cfg(feature = "persistence")]
+#[cfg(feature = "local")]
 pub mod constraints;
-#[cfg(feature = "persistence")]
+#[cfg(feature = "local")]
 pub mod convergence;
 pub mod device;
-#[cfg(feature = "persistence")]
+#[cfg(feature = "local")]
 pub mod device_session;
-#[cfg(feature = "persistence")]
+#[cfg(feature = "local")]
 pub mod historical_diff;
-#[cfg(feature = "persistence")]
+#[cfg(feature = "local")]
 pub mod horizon;
-#[cfg(feature = "persistence")]
+#[cfg(feature = "local")]
 pub mod local;
-#[cfg(feature = "persistence")]
+#[cfg(feature = "local")]
 pub mod log;
-#[cfg(feature = "persistence")]
+#[cfg(feature = "local")]
 pub mod plan_v2;
-#[cfg(feature = "persistence")]
+#[cfg(feature = "local")]
 pub mod private_fs;
-#[cfg(feature = "persistence")]
+#[cfg(feature = "local")]
 pub mod project;
-#[cfg(feature = "persistence")]
+#[cfg(feature = "local")]
 pub mod project_merge;
-#[cfg(feature = "persistence")]
+#[cfg(feature = "local")]
 pub mod receipt_journal;
 mod records;
-#[cfg(feature = "persistence")]
+#[cfg(feature = "local")]
 pub mod recovery;
-#[cfg(feature = "persistence")]
 pub mod relocation;
 #[cfg(feature = "persistence")]
 pub mod server_authority;
-#[cfg(feature = "persistence")]
+#[cfg(feature = "local")]
 pub mod state_export;
-#[cfg(feature = "persistence")]
+#[cfg(feature = "local")]
 pub mod xdoc;
 /// The pure build carries only the signed merge record (the merge needs persistence).
-#[cfg(not(feature = "persistence"))]
+#[cfg(not(feature = "local"))]
 pub mod convergence {
     pub use super::records::{Resolution, MAX_REPORTED_FILES, STRATEGY};
 }
 /// The pure build carries only the signed recovery source (planning needs persistence).
-#[cfg(not(feature = "persistence"))]
+#[cfg(not(feature = "local"))]
 pub mod recovery {
     pub use super::records::{Kind, Source};
 }
@@ -87,7 +86,7 @@ pub enum Error {
     StaleRef,
     #[error("missing commit {0:?}")]
     Missing(Address),
-    #[cfg(feature = "persistence")]
+    #[cfg(feature = "local")]
     #[error("repository database: {0}")]
     Db(#[from] sqlx::Error),
     #[error("repository encoding: {0}")]
@@ -142,17 +141,17 @@ pub struct Commit {
     // the merge-policy registry, over its 400 KiB gzip budget), so it refuses v4 commits.
     /// V4 merges only: one record per automatic project-level decision (rename
     /// follow, node/field merge under the embedded policy, edit follows move).
-    #[cfg(feature = "persistence")]
+    #[cfg(feature = "local")]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub project_resolutions: Vec<project::ProjectResolution>,
     /// V4 one-parent commits only: subtrees moved, copied, split off or joined
     /// between documents, with their deterministic destination identifiers.
-    #[cfg(feature = "persistence")]
+    #[cfg(feature = "local")]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub relocations: Vec<relocation::Relocation>,
     /// V4 merges only: the canonical merge policy every record was decided under
     /// and its hash, so `verify-merge` is self-contained (node-conflict design 6.3).
-    #[cfg(feature = "persistence")]
+    #[cfg(feature = "local")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merge_policy: Option<project::EmbeddedPolicy>,
     /// V4 commits of encrypted projects only (decision 035): epoch, membership-log head and
@@ -224,7 +223,7 @@ impl Commit {
 
     /// Whether decision 033's records are present, and whether they have a valid shape:
     /// a v4 merge has records and a policy; a v4 one-parent commit relocates.
-    #[cfg(feature = "persistence")]
+    #[cfg(feature = "local")]
     fn v4_records(&self) -> (bool, bool) {
         let v4 = !self.project_resolutions.is_empty()
             || !self.relocations.is_empty()
@@ -246,7 +245,7 @@ impl Commit {
     }
 
     /// The pure build carries no version 4 records.
-    #[cfg(not(feature = "persistence"))]
+    #[cfg(not(feature = "local"))]
     fn v4_records(&self) -> (bool, bool) {
         (false, false)
     }
@@ -319,7 +318,7 @@ impl Commit {
                 return Err(Error::Invalid("same-file resolution record"));
             }
         }
-        #[cfg(feature = "persistence")]
+        #[cfg(feature = "local")]
         if self.version == 4 {
             project::validate(self)?;
         }
@@ -367,7 +366,7 @@ pub trait Signer {
     fn sign_message(&self, message: &[u8]) -> Result<Vec<u8>, Error>;
 }
 
-#[cfg(feature = "persistence")]
+#[cfg(feature = "local")]
 impl Signer for Ed25519KeyPair {
     fn public_key_bytes(&self) -> Vec<u8> {
         KeyPair::public_key(self).as_ref().to_vec()
@@ -384,7 +383,7 @@ pub struct SignedCommit {
     pub signature: String,
 }
 
-#[cfg(feature = "persistence")]
+#[cfg(feature = "local")]
 impl SignedCommit {
     pub fn sign(mut commit: Commit, key: &(impl Signer + ?Sized)) -> Result<Self, Error> {
         commit.author_key = hex(&key.public_key_bytes());

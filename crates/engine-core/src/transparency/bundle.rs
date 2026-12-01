@@ -41,7 +41,7 @@ struct Wire {
 impl InclusionBundle {
     /// Canonical JSON: sorted keys, no whitespace.
     pub fn to_json(&self) -> Vec<u8> {
-        crate::log::canonical_json(&json!({
+        crate::hashing::canonical_json(&json!({
             "version": BUNDLE_VERSION,
             "leaf": self.leaf.to_value(),
             "index": self.index,

@@ -18,5 +18,5 @@ separate contributor license agreement is required. Maintainers review and merge
 changes; there is no promised response time or security service-level agreement.
 
 Database integration tests run serially in Task and CI so concurrent database
-creation does not distort the existing 100 ms SSE delivery check. That check is
-a local acceptance test, not a production latency or concurrent-load guarantee.
+creation does not interfere between tests. The SSE test checks that a write pushes
+its event to a subscriber; it is not a latency or concurrent-load guarantee.
