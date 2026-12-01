@@ -77,7 +77,7 @@ been published.
 
 The repository includes MIT LICENSE, origin NOTICE, README/setup, architecture/API
 notes, CONTRIBUTING, CODE_OF_CONDUCT, SECURITY, GOVERNANCE, ROADMAP, CHANGELOG,
-CODEOWNERS, issue/PR templates, Dependabot and CI. GitHub recognizes MIT and private
+issue/PR templates, Dependabot and CI. GitHub recognizes MIT and private
 vulnerability reporting is enabled. No crates.io package or binary distribution is
 implied by the source release.
 
