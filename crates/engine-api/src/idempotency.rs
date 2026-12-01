@@ -34,6 +34,20 @@ pub const TTL: Duration = Duration::hours(24);
 /// status, so a "pending" row is unambiguous.
 const PENDING_STATUS: i32 = 0;
 
+/// Longest key in characters, the `char_length` bound of the `idempotency_key` column
+/// (migration 0011).
+pub const MAX_KEY_CHARS: usize = 255;
+
+/// Refuse a key the column would reject, as a client error rather than a database one.
+pub fn check_key(key: &str) -> Result<(), ApiError> {
+    if key.is_empty() || key.chars().count() > MAX_KEY_CHARS {
+        return Err(ApiError::BadRequest {
+            reason: format!("Idempotency-Key must be 1 to {MAX_KEY_CHARS} characters"),
+        });
+    }
+    Ok(())
+}
+
 /// The outcome of reserving an idempotency key for a write.
 pub enum Reservation {
     /// This request owns execution; run the handler then call [`complete`].
@@ -55,6 +69,7 @@ pub async fn reserve(
     key: &str,
     path: &str,
 ) -> Result<Reservation, ApiError> {
+    check_key(key)?;
     // Drop an expired reservation for this exact key so a post-TTL reuse is fresh.
     sqlx::query(
         "delete from idempotency_key
@@ -150,5 +165,21 @@ pub async fn release(pool: &PgPool, identity_id: Uuid, key: &str) {
     .await
     {
         tracing::warn!(error = %err, "failed to release idempotency reservation");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keys_the_column_would_reject_are_client_errors() {
+        // Counted in characters, as Postgres `char_length` counts them (#166).
+        assert!(check_key("k").is_ok());
+        assert!(check_key(&"k".repeat(MAX_KEY_CHARS)).is_ok());
+        assert!(check_key(&"ক".repeat(MAX_KEY_CHARS)).is_ok());
+        for bad in [String::new(), "k".repeat(MAX_KEY_CHARS + 1)] {
+            assert!(matches!(check_key(&bad), Err(ApiError::BadRequest { .. })));
+        }
     }
 }

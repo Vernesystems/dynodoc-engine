@@ -2658,6 +2658,43 @@ async fn idempotency_key_dedupes_writes(pool: PgPool) {
     assert_eq!(after, 1);
 }
 
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_empty_or_overlong_idempotency_key_is_a_bad_request(pool: PgPool) {
+    // The column's length check used to surface as a 500 (#166).
+    let router = app(test_state(pool.clone()));
+    let author = seed_identity(&pool, "author@dynodoc.local").await;
+    let token = bearer(author);
+    let doc_id = create_document(&router, &token, "Form").await;
+
+    for key in [String::new(), "k".repeat(256)] {
+        let request = Request::builder()
+            .method("POST")
+            .uri(format!("/documents/{doc_id}/ops/node-create"))
+            .header("content-type", "application/json")
+            .header(header::AUTHORIZATION, &token)
+            .header("idempotency-key", &key)
+            .body(Body::from(
+                json!({ "node_type": "form", "pos": "a0", "node_id": "01ARZ3NDEKTSV4RRFFQ69G5FAV" })
+                    .to_string(),
+            ))
+            .unwrap();
+        let (status, body) = send(&router, request).await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "{} chars: {body}",
+            key.len()
+        );
+        assert_eq!(body["code"], "bad_request", "{body}");
+    }
+    let events: i64 = sqlx::query_scalar("select count(*) from event where document_id=$1")
+        .bind(doc_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(events, 0, "a refused key must not run the write");
+}
+
 // --- pagination -----------------------------------------------------------------
 
 #[sqlx::test(migrations = "../../migrations")]
