@@ -18,7 +18,9 @@
 //!
 //! With `detail=text` each entry is followed by its detail lines: a word-level inline diff
 //! `[-deleted-]{+inserted+}` for changed text, the block text for added blocks, and
-//! `A1<TAB>old<TAB>new` for changed cells.
+//! `A1<TAB>old<TAB>new` for changed cells. In the inline diff, unchanged text keeps three
+//! words either side of a change, and a deleted or inserted run longer than 2,000
+//! characters keeps its first and last 1,000 around ` … ` (`-D +I` count the whole run).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -48,6 +50,8 @@ const PREVIEW_CHARS: usize = 48;
 const CONTEXT_WORDS: usize = 3;
 /// Longer texts are shown as one replacement instead of a word diff.
 const WORD_DIFF_LIMIT: usize = 100_000;
+/// Longest changed run a word diff shows whole; a longer one keeps its first and last halves.
+const MAX_RUN_CHARS: usize = 2_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Detail {
@@ -153,6 +157,18 @@ enum Piece {
 
 fn word_count(s: &str) -> usize {
     s.split_whitespace().count()
+}
+
+/// The first and last `MAX_RUN_CHARS / 2` characters of a run longer than
+/// [`MAX_RUN_CHARS`], cut on character boundaries; `None` for a run shown whole.
+fn long_run_ends(s: &str) -> Option<(&str, &str)> {
+    let half = MAX_RUN_CHARS / 2;
+    if s.chars().count() <= MAX_RUN_CHARS {
+        return None;
+    }
+    let head = s.char_indices().nth(half).map_or(s.len(), |(i, _)| i);
+    let tail = s.char_indices().rev().nth(half - 1).map_or(0, |(i, _)| i);
+    Some((&s[..head], &s[tail..]))
 }
 
 /// Byte offset just after the `n`-th word of `s` (0 when `n` is 0).
@@ -269,15 +285,24 @@ fn word_diff(old: &str, new: &str) -> Words {
                 }
             }
             Piece::Change { del, ins } => {
+                // A long run keeps its ends, as long equal runs do; the counts stay whole.
+                let mut run = |text: &str, out: &mut String| match long_run_ends(text) {
+                    Some((head, tail)) => {
+                        esc(head, out);
+                        out.push_str(" … ");
+                        esc(tail, out);
+                    }
+                    None => esc(text, out),
+                };
                 if !del.is_empty() {
                     marked.push_str("[-");
-                    esc(del, &mut marked);
+                    run(del, &mut marked);
                     marked.push_str("-]");
                     ndel += del.chars().count();
                 }
                 if !ins.is_empty() {
                     marked.push_str("{+");
-                    esc(ins, &mut marked);
+                    run(ins, &mut marked);
                     marked.push_str("+}");
                     nins += ins.chars().count();
                 }
@@ -980,6 +1005,30 @@ mod tests {
         // An insertion at the end keeps the text before it.
         let w = word_diff("one two", "one two three");
         assert_eq!(w.marked, "one two{+ three+}");
+    }
+
+    #[test]
+    fn long_changed_runs_keep_their_ends() {
+        // A changed run was printed whole, however long (#162).
+        let ins = format!("{}{}", "a".repeat(2_500), "b".repeat(2_500));
+        let w = word_diff("keep", &format!("keep {ins}"));
+        let half = MAX_RUN_CHARS / 2;
+        // The run is " aaa…bbb" (5,001 characters): its first and last 1,000 are kept.
+        assert_eq!(
+            w.marked,
+            format!("keep{{+ {} … {}+}}", "a".repeat(half - 1), "b".repeat(half))
+        );
+        // The counts still give the whole run.
+        assert_eq!((w.del, w.ins), (0, 5_001));
+        // Cut on characters, never inside one.
+        let w = word_diff("", &"ক".repeat(MAX_RUN_CHARS + 1));
+        assert_eq!(
+            w.marked,
+            format!("{{+{} … {}+}}", "ক".repeat(half), "ক".repeat(half))
+        );
+        // A run of exactly the limit is shown whole.
+        let w = word_diff("", &"x".repeat(MAX_RUN_CHARS));
+        assert_eq!(w.marked, format!("{{+{}+}}", "x".repeat(MAX_RUN_CHARS)));
     }
 
     #[test]

@@ -185,6 +185,16 @@ pub fn fit(
     header: impl Fn(usize, bool) -> HeaderBuilder,
 ) -> Result<usize, AgentError> {
     let avail = units.get(start..).unwrap_or(&[]);
+    // A page that leaves units over carries `more` (and `warn=truncated`); the complete
+    // response does not, so it can be shorter than the page before it. Try it first; past
+    // it, the size only grows with each unit.
+    let all = avail.len().min(limit);
+    if all > 0 && start + all == units.len() {
+        let body: usize = fixed + avail.iter().map(|u| u.text.len()).sum::<usize>();
+        if header(all, false).assembled_len(body) <= max_bytes {
+            return Ok(all);
+        }
+    }
     let mut body = fixed;
     let mut taken = 0usize;
     for (i, unit) in avail.iter().take(limit).enumerate() {
@@ -292,6 +302,32 @@ mod tests {
         }
         assert_eq!(fit(&[], 0, 10, 500, 0, hdr), Ok(0));
         assert_eq!(fit(&units, 5, 10, 500, 0, hdr), Ok(0));
+    }
+
+    #[test]
+    fn the_complete_response_is_tried_even_when_a_shorter_page_would_not_fit() {
+        // A page that leaves units over carries `more` and `warn=truncated`; the complete
+        // one does not, so with a small last unit the complete response is the shorter
+        // of the two (#160).
+        let units = vec![unit(500), unit(1)];
+        let complete = hdr(2, false).assembled_len(501);
+        assert!(hdr(1, true).assembled_len(500) > complete);
+        assert_eq!(fit(&units, 0, 10, complete, 0, hdr), Ok(2));
+        // Resuming at the first unit, the same holds for the rest of the list.
+        let units = vec![unit(10), unit(500), unit(1)];
+        let complete = hdr(2, false).assembled_len(501);
+        assert_eq!(fit(&units, 1, 10, complete, 0, hdr), Ok(2));
+        // A limit that stops short of the end cannot use the complete header: the page
+        // keeps its cursor, and here it does not fit.
+        assert!(matches!(
+            fit(&units, 1, 1, complete, 0, hdr),
+            Err(AgentError::LimitExceeded { .. })
+        ));
+        // One byte less and only the partial page is left, which does not fit either.
+        assert!(matches!(
+            fit(&units, 1, 10, complete - 1, 0, hdr),
+            Err(AgentError::LimitExceeded { .. })
+        ));
     }
 
     #[test]

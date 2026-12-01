@@ -186,14 +186,21 @@ pub fn preview(
             .kv_opt("revision", opts.revision);
         (warnings.apply(h).kv("trust", "data"), warnings)
     };
-    // The longest prefix of entries whose whole response fits.
+    // The longest prefix of entries whose whole response fits. Every entry together drops
+    // `warn=truncated`, so that response can be shorter than the prefix before it: try it
+    // first (as `budget::fit` does).
     let (mut kept, mut size) = (0usize, 0usize);
-    for u in &units {
-        if header(kept + 1).0.assembled_len(size + u.len()) > max_bytes {
-            break;
+    let total: usize = units.iter().map(|u| u.len()).sum();
+    if header(units.len()).0.assembled_len(total) <= max_bytes {
+        kept = units.len();
+    } else {
+        for u in &units {
+            if header(kept + 1).0.assembled_len(size + u.len()) > max_bytes {
+                break;
+            }
+            kept += 1;
+            size += u.len();
         }
-        kept += 1;
-        size += u.len();
     }
     let (h, warnings) = header(kept);
     let text = h.assemble(&units[..kept].concat());
