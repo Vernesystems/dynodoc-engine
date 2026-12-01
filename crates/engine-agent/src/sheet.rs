@@ -488,7 +488,8 @@ pub fn profile(view: &SheetView) -> Profile {
             top: top.into_iter().map(|(k, v)| (sanitize(&k), v)).collect(),
             min: (nums > 0 && matches!(ty, "num" | "mixed")).then_some(min),
             max: (nums > 0 && matches!(ty, "num" | "mixed")).then_some(max),
-            sum: (nums > 0 && matches!(ty, "num" | "mixed")).then_some(sum),
+            // Finite cells can still add up to infinity; leave such a sum out.
+            sum: (nums > 0 && matches!(ty, "num" | "mixed") && sum.is_finite()).then_some(sum),
             pattern: pattern.map(|p| sanitize(&p)),
             exceptions,
             exceptions_more: more,
@@ -531,13 +532,15 @@ pub fn profile_unit(col: &ColumnProfile) -> Unit {
             .collect();
         line.push_str(&format!(" top={}", top.join(",")));
     }
-    if let (Some(min), Some(max), Some(sum)) = (col.min, col.max, col.sum) {
+    if let (Some(min), Some(max)) = (col.min, col.max) {
         line.push_str(&format!(
-            " min={} max={} sum={}",
+            " min={} max={}",
             format_number(min),
-            format_number(max),
-            format_number(sum)
+            format_number(max)
         ));
+        if let Some(sum) = col.sum {
+            line.push_str(&format!(" sum={}", format_number(sum)));
+        }
     }
     if let Some(p) = &col.pattern {
         let ex = if col.exceptions.is_empty() {
@@ -633,5 +636,54 @@ mod tests {
         sheet(&mut b, 2, "Budget");
         let fx = b.snapshot();
         assert_eq!(label_of(&fx.state, "Budget").unwrap(), "Budget");
+    }
+
+    #[test]
+    fn an_overflowing_sum_is_left_out_but_min_and_max_stay() {
+        // Finite cells can add up to infinity: the line said `sum=inf` while the JSON
+        // mirror said `"sum": null` (#164).
+        use crate::fixtures::Builder;
+        use crate::model::FileKind;
+        use engine_shared::NodeType;
+        use serde_json::json;
+
+        let mut b = Builder::new(FileKind::Spreadsheet, "overflow", 0x164);
+        let root = b.node(NodeType::Form, None, 0, json!({"label": "Book"}));
+        let sheet = b.node(
+            NodeType::Section,
+            Some(&root),
+            1,
+            json!({"label": "S", "kind": "sheet", "columns": 2}),
+        );
+        for (i, (a, q)) in [("Amount", "Qty"), ("1e308", "2"), ("1e308", "3")]
+            .iter()
+            .enumerate()
+        {
+            b.node(
+                NodeType::Item,
+                Some(&sheet),
+                i as u64,
+                json!({"cell_0": a, "cell_1": q}),
+            );
+        }
+        let fx = b.snapshot();
+        let tree = Tree::new(&fx.state);
+        let node = tree.sheets()[0];
+        let p = profile(&SheetView::new(&tree, node));
+        let (amount, qty) = (&p.columns[0], &p.columns[1]);
+
+        assert_eq!(amount.sum, None);
+        assert_eq!((amount.min, amount.max), (Some(1e308), Some(1e308)));
+        let line = profile_unit(amount).text;
+        assert!(line.contains(" min=1e308 max=1e308"), "{line}");
+        assert!(!line.contains("sum=") && !line.contains("inf"), "{line}");
+        assert_eq!(
+            serde_json::to_value(amount).unwrap()["sum"],
+            serde_json::Value::Null
+        );
+
+        // An ordinary column keeps its sum.
+        assert_eq!(qty.sum, Some(5.0));
+        assert!(profile_unit(qty).text.contains(" min=2 max=3 sum=5"));
     }
 }
