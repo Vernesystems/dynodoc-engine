@@ -102,7 +102,8 @@ pub fn used_cols(rows: &[&MaterializedNode]) -> usize {
     cols
 }
 
-/// A sheet by name (exact) or by ref. A name wins over a ref spelled the same.
+/// A sheet by name (exact, else as shown without hidden characters) or by ref. A name
+/// wins over a ref spelled the same.
 pub fn select_sheet<'a>(
     tree: &Tree<'a>,
     idx: &RefIndex,
@@ -110,11 +111,25 @@ pub fn select_sheet<'a>(
     field: &'static str,
 ) -> Result<&'a MaterializedNode, AgentError> {
     let sheets = tree.sheets();
-    let by_name: Vec<_> = sheets
-        .iter()
-        .copied()
-        .filter(|s| field_string(&s.current_fields["label"]) == qualifier)
-        .collect();
+    let named = |shown: bool| -> Vec<&'a MaterializedNode> {
+        sheets
+            .iter()
+            .copied()
+            .filter(|s| {
+                let label = field_string(&s.current_fields["label"]);
+                if shown {
+                    sanitize(&label) == qualifier
+                } else {
+                    label == qualifier
+                }
+            })
+            .collect()
+    };
+    // The exact stored name first; then the name as shown, without hidden characters.
+    let mut by_name = named(false);
+    if by_name.is_empty() {
+        by_name = named(true);
+    }
     match by_name.as_slice() {
         [one] => return Ok(one),
         [_, _, ..] => return Err(AgentError::BadRequest { field }),
@@ -580,6 +595,47 @@ mod tests {
             "='My Sheet'!A{r}+Other!B{r}"
         );
         assert_eq!(normalize_formula("=SUM(D2:G2)", 5), "=SUM(D{r-3}:G{r-3})");
+    }
+
+    #[test]
+    fn a_sheet_is_selected_by_the_name_it_is_shown_with() {
+        // Sheet names are shown without hidden characters; selection compared the raw
+        // label only (#163). An exact raw match still wins.
+        use crate::fixtures::Builder;
+        use crate::model::FileKind;
+        use engine_shared::NodeType;
+        use serde_json::json;
+
+        let sheet = |b: &mut Builder, pos: u64, label: &str| {
+            let root = b.node(NodeType::Form, None, pos * 10, json!({"label": "Book"}));
+            b.node(
+                NodeType::Section,
+                Some(&root),
+                pos * 10 + 1,
+                json!({"label": label, "kind": "sheet", "columns": 2}),
+            )
+        };
+        let label_of = |state, q: &str| -> Result<String, AgentError> {
+            let tree = Tree::new(state);
+            let idx = RefIndex::from_state(state);
+            select_sheet(&tree, &idx, q, "sheet")
+                .map(|n| field_string(&n.current_fields["label"]).to_string())
+        };
+
+        let mut b = Builder::new(FileKind::Spreadsheet, "hidden-sheet", 0x163);
+        sheet(&mut b, 1, "Bud\u{200B}get");
+        let fx = b.snapshot();
+        assert_eq!(label_of(&fx.state, "Budget").unwrap(), "Bud\u{200B}get");
+        assert_eq!(
+            label_of(&fx.state, "Bud\u{200B}get").unwrap(),
+            "Bud\u{200B}get"
+        );
+
+        let mut b = Builder::new(FileKind::Spreadsheet, "both-sheets", 0x1630);
+        sheet(&mut b, 1, "Bud\u{200B}get");
+        sheet(&mut b, 2, "Budget");
+        let fx = b.snapshot();
+        assert_eq!(label_of(&fx.state, "Budget").unwrap(), "Budget");
     }
 
     #[test]

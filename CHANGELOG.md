@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### vsss-rs 6 for the escrow ceremony - 2026-11-29
+
+`vsss-rs` 5.4.0 to 6.0.1 (Dependabot #151), which removes `crypto-bigint` 0.5.5 and 0.6.1
+from `Cargo.lock` and clears RUSTSEC-2026-0387 from `cargo audit`. vsss-rs 6 takes a
+`rand_core` 0.10 generator, so `escrow::split` now draws from `getrandom::SysRng` (getrandom
+0.4, already in the lockfile, now with `sys_rng`). `hpke` keeps `rand_core` 0.6. The escrow
+share format is unchanged: shares written with vsss-rs 5.4 combine under 6.0.1 (checked by
+recovering four 3-of-5 subsets of a 5.4 ceremony). An OS generator failure while splitting
+now panics instead of returning `Error::Random`. No migration, event format or API change.
+Still reported: `rsa` 0.9.10 (RUSTSEC-2023-0071), in `Cargo.lock` only and not built.
+
 ### Open pull requests #126 to #141 integrated - 2026-11-22
 
 - Incremental history archive import, offline recovery preflight, historical file diff

@@ -311,6 +311,38 @@ fn a_preview_never_exceeds_max_bytes() {
 }
 
 #[test]
+fn a_budget_of_exactly_the_complete_preview_keeps_every_entry() {
+    // The complete preview has no `warn=truncated`, so it can be shorter than the prefix
+    // before it; a budget that holds it must not truncate (#160).
+    let fx = eighty();
+    let c = build(
+        &fx,
+        json!([{"op": "replace_all", "find": "TERMX", "with": "procedure", "expect": 80}]),
+    );
+    for detail in [Detail::Summary, Detail::Text] {
+        let with = |max: usize| {
+            preview(
+                &fx.meta,
+                &fx.state,
+                &c,
+                &PreviewOptions {
+                    max_bytes: Some(max),
+                    detail,
+                    ..PreviewOptions::default()
+                },
+            )
+            .unwrap()
+        };
+        let full = with(MAX_MAX_BYTES);
+        assert!(!full.data.truncated);
+        let exact = with(full.text.len());
+        assert!(!exact.data.truncated, "{detail:?}");
+        assert_eq!(exact.text, full.text);
+        assert!(with(full.text.len() - 1).data.truncated);
+    }
+}
+
+#[test]
 fn a_preview_is_far_smaller_than_the_state() {
     // The token argument of spec 8.7 / AI-AGENT-TOKEN-EFFICIENCY: the response to a one-line
     // edit is a few hundred bytes however large the file is.

@@ -90,11 +90,13 @@ pub fn split(secret: &Key, threshold: u8, shares: u8) -> Result<Vec<Share>, Erro
         return Err(Error::Malformed("escrow threshold: 2 <= t <= n <= 32"));
     }
     let recipient = recovery::escrow_recipient(secret)?.public_hex();
+    // vsss-rs 6 takes an infallible rand_core 0.10 generator, so an OS generator failure
+    // panics here instead of returning `Error::Random`.
     let raw = Gf256::split_array(
         usize::from(threshold),
         usize::from(shares),
         secret.as_bytes(),
-        rand_core::OsRng,
+        getrandom::rand_core::UnwrapErr(getrandom::SysRng),
     )
     .map_err(|_| Error::Random)?;
     let out: Vec<Share> = raw

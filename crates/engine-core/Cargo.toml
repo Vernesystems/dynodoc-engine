@@ -29,6 +29,7 @@ persistence = [
     "dep:zeroize",
     "dep:subtle",
     "dep:vsss-rs",
+    "dep:getrandom",
 ]
 # Network key providers for at-rest encryption: Vault Transit, AWS KMS, Google Cloud KMS and
 # Azure Key Vault over their REST APIs (decision 041).
@@ -46,6 +47,7 @@ rand_core = { workspace = true, optional = true }
 zeroize = { workspace = true, optional = true }
 subtle = { workspace = true, optional = true }
 vsss-rs = { workspace = true, optional = true }
+getrandom = { workspace = true, optional = true }
 base64 = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
