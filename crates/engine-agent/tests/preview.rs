@@ -370,6 +370,43 @@ fn a_large_set_text_still_previews_with_detail_text() {
 }
 
 #[test]
+fn a_large_added_block_still_previews_with_detail_text() {
+    // An added block's whole text became its detail lines, so one large insertion
+    // exceeded 64,000 bytes and the preview failed with `limit_exceeded` (#181).
+    let d = fixtures::document();
+    let text = format!("{}END", "word ".repeat(14_000));
+    let c = build(
+        &d.base,
+        json!([{"op": "insert", "after": rf(&d.base, &d.ids["long"]), "blocks": [{"t": "p", "text": text}]}]),
+    );
+    for max in [MIN_MAX_BYTES, 4_096, MAX_MAX_BYTES] {
+        let r = preview(
+            &d.base.meta,
+            &d.base.state,
+            &c,
+            &PreviewOptions {
+                max_bytes: Some(max),
+                detail: Detail::Text,
+                ..PreviewOptions::default()
+            },
+        )
+        .unwrap_or_else(|e| panic!("max_bytes {max}: {e}"));
+        assert!(r.text.len() <= max);
+        if max == MAX_MAX_BYTES {
+            // The start and the end of the insertion are shown, around ` … `.
+            assert!(
+                r.text.contains("word word") && r.text.contains(" … "),
+                "{}",
+                r.text
+            );
+            assert!(r.text.contains("word END"), "{}", r.text);
+            let (_, lines) = split_response(&r.text).unwrap();
+            parse::diff_lines(&lines).unwrap_or_else(|e| panic!("{e}\n{}", r.text));
+        }
+    }
+}
+
+#[test]
 fn a_preview_is_far_smaller_than_the_state() {
     // The token argument of spec 8.7 / AI-AGENT-TOKEN-EFFICIENCY: the response to a one-line
     // edit is a few hundred bytes however large the file is.

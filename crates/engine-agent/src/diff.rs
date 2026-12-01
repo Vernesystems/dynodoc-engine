@@ -419,6 +419,7 @@ fn diff_documents(
                 let mut lines = Vec::new();
                 if detail == Detail::Text {
                     let (ls, d) = body_lines(&b.text, false, Ctx::Diff);
+                    let ls = bound_detail(ls);
                     dropped.add(d);
                     e.detail = ls.iter().map(|l| crate::escape::sanitize(l)).collect();
                     lines = ls
@@ -475,6 +476,87 @@ fn diff_documents(
 }
 
 /// The inline-diff text for the typed data: the line escapes undone, markers kept.
+/// Longest detail (in characters, over all its lines) an added block shows whole. A longer
+/// one keeps about half of this from its start and half from its end around ` … `.
+const MAX_ADDED_DETAIL_CHARS: usize = 2_000;
+
+/// True when the byte offset `at` of escaped text `s` follows an escaping backslash (an
+/// odd run of backslashes), so cutting there would split an escape such as `\n`.
+fn inside_escape(s: &str, at: usize) -> bool {
+    s[..at].bytes().rev().take_while(|b| *b == b'\\').count() % 2 == 1
+}
+
+/// Byte offset after the first `n` characters of `s`, moved back so it never splits an
+/// escape.
+fn cut_after(s: &str, n: usize) -> usize {
+    let at = s.char_indices().nth(n).map_or(s.len(), |(i, _)| i);
+    if inside_escape(s, at) {
+        at - 1
+    } else {
+        at
+    }
+}
+
+/// Byte offset where the last `n` characters of `s` start, moved back over an escaping
+/// backslash so the escape stays whole.
+fn cut_before(s: &str, n: usize) -> usize {
+    let at = if n == 0 {
+        s.len()
+    } else {
+        s.char_indices().rev().nth(n - 1).map_or(0, |(i, _)| i)
+    };
+    if inside_escape(s, at) {
+        at - 1
+    } else {
+        at
+    }
+}
+
+/// Bound the escaped detail lines of an added block: whole when short, otherwise its start
+/// and end, joined by ` … ` within a line or by a `…` line between lines. Line guards are
+/// applied afterwards by the caller, so a kept tail cannot pose as an entry line.
+fn bound_detail(lines: Vec<String>) -> Vec<String> {
+    let total: usize = lines.iter().map(|l| l.chars().count()).sum();
+    if total <= MAX_ADDED_DETAIL_CHARS {
+        return lines;
+    }
+    let half = MAX_ADDED_DETAIL_CHARS / 2;
+    // The kept start ends at line `hi`, byte `hb`; the kept end starts at line `ti`,
+    // byte `tb`. Each side holds at most `half` characters, so they never overlap.
+    let (mut hi, mut hb, mut left) = (0, 0, half);
+    for (i, l) in lines.iter().enumerate() {
+        let n = l.chars().count();
+        if n > left {
+            (hi, hb) = (i, cut_after(l, left));
+            break;
+        }
+        left -= n;
+    }
+    let (mut ti, mut tb, mut left) = (lines.len() - 1, 0, half);
+    for (i, l) in lines.iter().enumerate().rev() {
+        let n = l.chars().count();
+        if n > left {
+            (ti, tb) = (i, cut_before(l, left));
+            break;
+        }
+        left -= n;
+    }
+    let mut out: Vec<String> = lines[..hi].to_vec();
+    if hi == ti {
+        out.push(format!("{} … {}", &lines[hi][..hb], &lines[ti][tb..]));
+    } else {
+        if hb > 0 {
+            out.push(lines[hi][..hb].to_string());
+        }
+        out.push("…".to_string());
+        if tb < lines[ti].len() {
+            out.push(lines[ti][tb..].to_string());
+        }
+    }
+    out.extend(lines[ti + 1..].iter().cloned());
+    out
+}
+
 fn plain_marked(w: &Words) -> String {
     crate::escape::unescape(&w.marked).unwrap_or_default()
 }
@@ -947,6 +1029,53 @@ mod tests {
         // A run of exactly the limit is shown whole.
         let w = word_diff("", &"x".repeat(MAX_RUN_CHARS));
         assert_eq!(w.marked, format!("{{+{}+}}", "x".repeat(MAX_RUN_CHARS)));
+    }
+
+    #[test]
+    fn added_detail_keeps_its_start_and_end() {
+        // An added block's detail was printed whole, however long (#181).
+        let half = MAX_ADDED_DETAIL_CHARS / 2;
+        let chars = |v: &[String]| v.iter().map(|l| l.chars().count()).sum::<usize>();
+
+        // Short detail is unchanged.
+        let short = vec!["a".repeat(MAX_ADDED_DETAIL_CHARS)];
+        assert_eq!(bound_detail(short.clone()), short);
+
+        // One long line keeps both ends on one line.
+        let line = format!("{}{}", "a".repeat(3_000), "b".repeat(3_000));
+        assert_eq!(
+            bound_detail(vec![line]),
+            [format!("{} … {}", "a".repeat(half), "b".repeat(half))]
+        );
+
+        // Many lines (a list or table): whole lines from each end, a `…` line between.
+        let rows: Vec<String> = (0..500).map(|n| format!("r{n}\tcell")).collect();
+        let out = bound_detail(rows.clone());
+        assert_eq!(out[0], rows[0]);
+        assert_eq!(out.last(), rows.last());
+        assert!(out.contains(&"…".to_string()));
+        assert!(chars(&out) <= MAX_ADDED_DETAIL_CHARS + 1);
+
+        // Never split an escape: put `\n` across both cut points.
+        let esc = format!(
+            "{}\\n{}\\n{}",
+            "x".repeat(half - 1),
+            "y".repeat(5_000),
+            "z".repeat(half - 1)
+        );
+        let out = bound_detail(vec![esc]);
+        let (head, tail) = out[0].split_once(" … ").unwrap();
+        assert!(!head.ends_with('\\') || head.ends_with("\\\\"), "{head:?}");
+        assert!(tail.starts_with("\\n"), "{tail:?}");
+        assert_eq!(head, "x".repeat(half - 1));
+        assert!(crate::escape::unescape(&out[0]).is_ok());
+
+        // Cut on characters, never inside one.
+        let out = bound_detail(vec!["ক".repeat(MAX_ADDED_DETAIL_CHARS + 1)]);
+        assert_eq!(
+            out,
+            [format!("{} … {}", "ক".repeat(half), "ক".repeat(half))]
+        );
     }
 
     #[test]
