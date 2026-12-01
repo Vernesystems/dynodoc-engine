@@ -2,6 +2,33 @@
 
 ## Unreleased
 
+## engine-v0.2.0 - 2026-12-01
+
+The first release under the [consumer contract](docs/CONSUMER-CONTRACT.md). Everything
+below down to `0.1.0` shipped since 2026-09-22; the `engine-v0.1.0` tag (`bb007d6`,
+2026-11-28) marked the engine-admin split without a changelog section of its own.
+
+### Versions, conformance vectors and pull requests #153 to #190 - 2026-12-01
+
+- Versioning policy and published wire vectors for other engines
+  (`docs/CONSUMER-CONTRACT.md`, `tests/fixtures/conformance-v1.json`).
+- Browser-assisted CLI login endpoints (#154) and operator CLI fixes (#153).
+- Dependencies: url 2.5.9 (#147), thiserror 2 (#149), getrandom 0.4.3 (#148),
+  zeroize 1.9.2 (#150).
+- Engine core: diff3-grapheme keeps text that starts with U+FFFC (#173), DOCX import
+  ignores tab-stop definitions (#174), SheetShift merges cells beyond `columns` (#175),
+  formula rewrites keep a reversed range's orientation (#185), the OOXML reader refuses
+  signed character references (#186).
+- API: export tokens map the nodes of the requested revision (#176); an empty or
+  over-long `Idempotency-Key` is a 400 (#177). `engine-admin openapi --out -` writes
+  to standard output (#187).
+- Agent protocol: fitting tries the complete response first (#178), half word
+  boundaries for whole-word find (#179), bounded `detail=text` for long changed runs
+  (#182) and large added blocks (#188), displayed titles and sheet names match (#183),
+  no `sum=inf` in the column profile (#184).
+- `.github/CODEOWNERS` removed (#190).
+
+
 ### vsss-rs 6 for the escrow ceremony - 2026-11-29
 
 `vsss-rs` 5.4.0 to 6.0.1 (Dependabot #151), which removes `crypto-bigint` 0.5.5 and 0.6.1
