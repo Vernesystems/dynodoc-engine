@@ -786,3 +786,42 @@ fn the_documented_attacks() {
     );
     assert!(!r.text.contains('\u{e0041}') && !r.text.contains('\u{202e}'));
 }
+
+#[test]
+fn a_title_query_matches_the_title_as_shown() {
+    // Titles are shown without hidden characters; `q` matched only the raw text (#163).
+    let entry = |n: u128, title: &str| FileEntry {
+        id: engine_shared::DocumentId(uuid::Uuid::from_u128(n)),
+        kind: FileKind::Document,
+        rev: 1,
+        project_id: uuid::Uuid::nil(),
+        project: "P".into(),
+        role: "editor".into(),
+        title: title.into(),
+    };
+    let entries = [
+        entry(1, "Quar\u{200B}terly report"),
+        entry(2, "Annual review"),
+    ];
+    let count = |q: &str| {
+        files(
+            &entries,
+            &FilesOptions {
+                q: Some(q.into()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .data
+        .files
+        .len()
+    };
+    assert_eq!(count("Quarterly"), 1);
+    assert_eq!(
+        count("quar\u{200B}terly"),
+        1,
+        "the raw spelling still matches"
+    );
+    assert_eq!(count("annual"), 1);
+    assert_eq!(count("monthly"), 0);
+}
