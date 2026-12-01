@@ -1,16 +1,27 @@
 //! Browser-assisted CLI device login (RFC 8628-style with Ed25519 proof-of-possession).
 //!
 //! 1. `POST /auth/cli-login/start` (public, rate-limited) registers a pending request for
-//!    an Ed25519 public key and returns a short-lived `device_code`, a human-readable
+//!    an Ed25519 public key and the key's class (`person`, the default, or `agent` for
+//!    `dynodoc login --agent`) and returns a short-lived `device_code`, a human-readable
 //!    `user_code` (`ABCD-EFGH`), a `challenge_nonce`, and the server's authority identity.
 //! 2. The user visits `/cli-login?code=ABCD-EFGH` in their browser, signs in if needed,
-//!    verifies the code & key fingerprint, and clicks Approve. The web server calls
+//!    compares the code and the key fingerprint ([`key_fingerprint`], which the CLI prints
+//!    too) with the terminal, and clicks Approve. The web server calls
 //!    `GET /auth/cli-login/lookup` and `POST /auth/cli-login/approve` with the user's
 //!    browser PASETO session (device/OAuth sessions are refused).
 //! 3. `POST /auth/cli-login/poll` submits `device_code` and an Ed25519 signature over the
 //!    `challenge_nonce` + `public_key`. Once approved, the server atomically consumes the
 //!    request, verifies proof-of-possession, enrolls the `device_signing_key`, and returns
-//!    the enrolled `key_id` and account summary.
+//!    the enrolled `key_id` and account summary. A key the approving account already holds
+//!    (a second `dynodoc login` with the same key) is confirmed, never re-enrolled or widened.
+//!
+//! An agent key is enrolled with no project: like one enrolled in Profile -> Signing keys, it
+//! reads nothing until its person grants it `content:read` on a project, and it never gets the
+//! account-wide mode. A person's key can never hold the content scopes (decision 026).
+//!
+//! Hosted and self-hosted installations serve these routes to the CLI through the web tier's
+//! `/api/device/` relay (bearer and body only, never a cookie); the browser approval page is
+//! `/cli-login` on the same origin.
 
 use axum::extract::{Query, State};
 use axum::routing::{get, post};
@@ -54,6 +65,10 @@ pub struct StartRequest {
     /// Optional human-readable device label (1..=80 chars, no control characters).
     #[serde(default)]
     pub label: Option<String>,
+    /// `person` (the default) or `agent`: an AI agent's key, which can only ever hold the
+    /// content scopes, each granted per project in the browser.
+    #[serde(default)]
+    pub class: Option<String>,
 }
 
 #[derive(Serialize, utoipa::ToSchema)]
@@ -79,6 +94,8 @@ pub struct LookupResponse {
     pub label: String,
     pub public_key: String,
     pub fingerprint: String,
+    /// `person` or `agent`.
+    pub class: String,
     pub expires_at: chrono::DateTime<chrono::Utc>,
 }
 
@@ -111,6 +128,12 @@ pub struct PollResponse {
     pub email: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project_access: Option<String>,
+    /// `person` or `agent`, once approved.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub class: Option<String>,
+    /// True when the approving account already held this key (nothing was enrolled).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub reused: bool,
 }
 
 fn bad(reason: &str) -> ApiError {
@@ -127,6 +150,14 @@ fn sanitize_label(raw: Option<&str>) -> Result<String, ApiError> {
         Some(_) => Err(bad(
             "label must be 1 to 80 characters without control characters",
         )),
+    }
+}
+
+fn key_class(raw: Option<&str>) -> Result<&'static str, ApiError> {
+    match raw {
+        None | Some("person") => Ok("person"),
+        Some("agent") => Ok("agent"),
+        Some(_) => Err(bad("class must be person or agent")),
     }
 }
 
@@ -219,6 +250,7 @@ pub async fn start(
     validate_public_key(&req.public_key)
         .map_err(|_| bad("Use a lowercase hexadecimal Ed25519 public key"))?;
     let label = sanitize_label(req.label.as_deref())?;
+    let class = key_class(req.class.as_deref())?;
 
     let mut tx = state.pool.begin().await?;
     let window_key = sha256(format!("cli-login-start-v1:{}", req.public_key).as_bytes());
@@ -237,14 +269,18 @@ pub async fn start(
         return Err(ApiError::RateLimited { retry_after: 900 });
     }
 
-    let already_enrolled: bool =
-        sqlx::query_scalar("select exists(select 1 from device_signing_key where public_key=$1)")
-            .bind(&req.public_key)
-            .fetch_one(&mut *tx)
-            .await?;
-    if already_enrolled {
+    // An enrolled key may sign in again (poll confirms it belongs to the approving account);
+    // a revoked key never comes back, so say so before anyone approves it.
+    let revoked: bool = sqlx::query_scalar(
+        "select exists(select 1 from device_signing_key k join device_key_revocation r on r.key_id=k.id where k.public_key=$1)",
+    )
+    .bind(&req.public_key)
+    .fetch_one(&mut *tx)
+    .await?;
+    if revoked {
+        tx.commit().await?;
         return Err(ApiError::Conflict {
-            reason: "This public key is already enrolled; generate a fresh device key".into(),
+            reason: "This key was revoked; generate a fresh device key".into(),
         });
     }
 
@@ -262,8 +298,8 @@ pub async fn start(
     let id = Uuid::new_v4();
 
     sqlx::query(
-        "insert into cli_login_request(id, device_code_hash, user_code, public_key, label, challenge_nonce, status, expires_at)
-         values($1, $2, $3, $4, $5, $6, 'pending', now() + make_interval(secs => $7))",
+        "insert into cli_login_request(id, device_code_hash, user_code, public_key, label, challenge_nonce, status, key_class, expires_at)
+         values($1, $2, $3, $4, $5, $6, 'pending', $7, now() + make_interval(secs => $8))",
     )
     .bind(id)
     .bind(device_code_hash)
@@ -271,20 +307,14 @@ pub async fn start(
     .bind(&req.public_key)
     .bind(&label)
     .bind(&challenge)
+    .bind(class)
     .bind(REQUEST_TTL_SECONDS)
     .execute(&mut *tx)
     .await?;
 
-    crate::product::audit(
-        &mut tx,
-        id,
-        "auth.cli_login.started",
-        id,
-        json!({"label": label}),
-    )
-    .await
-    .ok();
-
+    // No audit row here: nobody is signed in yet (`operation_audit.actor_id` is an identity, so
+    // a row naming the request failed and silently rolled the request back). The approval and
+    // the completion are audited under the account, with this request's id.
     tx.commit().await?;
 
     Ok(Json(StartResponse {
@@ -323,15 +353,15 @@ pub async fn lookup(
     let Some(user_code) = normalize_user_code(&query.code) else {
         return Err(bad("Enter the 8-character code shown in your terminal"));
     };
-    let row: Option<(String, String, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(
-        "select label, public_key, expires_at from cli_login_request
+    let row: Option<(String, String, String, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(
+        "select label, public_key, key_class, expires_at from cli_login_request
          where user_code=$1 and status='pending' and expires_at > now()
          order by created_at desc limit 1",
     )
     .bind(&user_code)
     .fetch_optional(&state.pool)
     .await?;
-    let Some((label, public_key, expires_at)) = row else {
+    let Some((label, public_key, class, expires_at)) = row else {
         return Err(ApiError::NotFound);
     };
     let fingerprint = key_fingerprint(&public_key);
@@ -340,6 +370,7 @@ pub async fn lookup(
         label,
         public_key,
         fingerprint,
+        class,
         expires_at,
     }))
 }
@@ -378,17 +409,20 @@ pub async fn approve(
     let mut tx = state.pool.begin().await?;
     account_lock(&mut tx, &auth).await?;
 
-    let row_id: Option<Uuid> = sqlx::query_scalar(
-        "select id from cli_login_request
+    let row: Option<(Uuid, String)> = sqlx::query_as(
+        "select id, key_class from cli_login_request
          where user_code=$1 and status='pending' and expires_at > now()
          order by created_at desc limit 1 for update",
     )
     .bind(&user_code)
     .fetch_optional(&mut *tx)
     .await?;
-    let Some(row_id) = row_id else {
+    let Some((row_id, class)) = row else {
         return Err(ApiError::NotFound);
     };
+    // The account-wide mode never reaches the content scopes (`key_reaches`); keep it off
+    // for an agent key so its only access is the per-project grant its person makes.
+    let all_projects = req.all_projects && class == "person";
 
     sqlx::query(
         "update cli_login_request
@@ -399,7 +433,7 @@ pub async fn approve(
     .bind(next_status)
     .bind(auth.identity_id)
     .bind(auth.session_generation)
-    .bind(req.all_projects)
+    .bind(all_projects)
     .execute(&mut *tx)
     .await?;
 
@@ -412,12 +446,12 @@ pub async fn approve(
             "auth.cli_login.denied"
         },
         row_id,
-        json!({"all_projects": req.all_projects}),
+        json!({"all_projects": all_projects, "class": class}),
     )
     .await?;
 
     tx.commit().await?;
-    Ok(Json(json!({ "status": next_status })))
+    Ok(Json(json!({ "status": next_status, "class": class })))
 }
 
 #[utoipa::path(
@@ -429,7 +463,7 @@ pub async fn approve(
         (status = 200, description = "Pending or approved with enrolled key", body = PollResponse),
         (status = 401, description = "Invalid proof-of-possession or expired"),
         (status = 403, description = "Denied by user"),
-        (status = 409, description = "Device limit reached or key already enrolled")
+        (status = 409, description = "Device limit reached, or the key is revoked, held by another account or enrolled with the other class")
     ),
     tag = "auth"
 )]
@@ -453,11 +487,12 @@ pub async fn poll(
         identity_id: Option<Uuid>,
         session_generation: Option<i32>,
         grant_all_projects: bool,
+        key_class: String,
         expired: bool,
     }
 
     let row: Option<Row> = sqlx::query_as(
-        "select id, public_key, label, challenge_nonce, status, identity_id, session_generation, grant_all_projects, (expires_at <= now()) as expired
+        "select id, public_key, label, challenge_nonce, status, identity_id, session_generation, grant_all_projects, key_class, (expires_at <= now()) as expired
          from cli_login_request where device_code_hash=$1 for update",
     )
     .bind(code_hash)
@@ -481,6 +516,8 @@ pub async fn poll(
             identity_id: None,
             email: None,
             project_access: None,
+            class: None,
+            reused: false,
         }));
     }
 
@@ -501,6 +538,61 @@ pub async fn poll(
     let Some(email) = active_email else {
         return Err(ApiError::Unauthorized);
     };
+
+    // A second `dynodoc login` with a key this account already holds: confirm it as it is.
+    // The approval never changes its access mode or class (as an exact retry of POST /devices).
+    // No row lock: key rows never change (the runtime role may not lock them), and the request
+    // row above is already held; a racing enrolment of the same key loses on the unique key.
+    let existing: Option<(Uuid, Uuid, bool, String, String)> = sqlx::query_as(
+        "select k.id, k.identity_id, exists(select 1 from device_key_revocation r where r.key_id=k.id),
+                coalesce((select a.project_access from device_key_access a where a.key_id=k.id), 'granted'),
+                coalesce((select c.class from device_key_class c where c.key_id=k.id), 'person')
+         from device_signing_key k where k.public_key=$1",
+    )
+    .bind(&row.public_key)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some((key_id, owner, revoked, mode, class)) = existing {
+        let refusal = if owner != identity_id {
+            Some("This key is enrolled to another account; use a fresh key".to_owned())
+        } else if revoked {
+            Some("This key was revoked; use a fresh key".to_owned())
+        } else if class != row.key_class {
+            Some(format!(
+                "This key is enrolled as a {class} key; use a separate key for the {} login",
+                row.key_class
+            ))
+        } else {
+            None
+        };
+        if let Some(reason) = refusal {
+            return Err(ApiError::Conflict { reason });
+        }
+        sqlx::query(
+            "update cli_login_request set status='consumed', consumed_at=now() where id=$1",
+        )
+        .bind(row.id)
+        .execute(&mut *tx)
+        .await?;
+        crate::product::audit(
+            &mut tx,
+            identity_id,
+            "auth.cli_login.completed",
+            key_id,
+            json!({"public_key": row.public_key, "project_access": mode, "class": class, "reused": true}),
+        )
+        .await?;
+        tx.commit().await?;
+        return Ok(Json(PollResponse {
+            status: "approved".into(),
+            key_id: Some(key_id),
+            identity_id: Some(identity_id),
+            email: Some(email),
+            project_access: Some(mode),
+            class: Some(class),
+            reused: true,
+        }));
+    }
 
     let (total, active): (i64, i64) = sqlx::query_as(
         "select count(*), count(*) filter(where not exists(select 1 from device_key_revocation r where r.key_id=k.id))
@@ -550,9 +642,10 @@ pub async fn poll(
         .execute(&mut *tx)
         .await?;
     sqlx::query(
-        "insert into device_key_class(key_id, class, label, client_kind) values($1, 'person', $2, null)",
+        "insert into device_key_class(key_id, class, label, client_kind) values($1, $2, $3, null)",
     )
     .bind(key_id)
+    .bind(&row.key_class)
     .bind(&row.label)
     .execute(&mut *tx)
     .await?;
@@ -567,7 +660,7 @@ pub async fn poll(
         identity_id,
         "auth.cli_login.completed",
         key_id,
-        json!({"public_key": row.public_key, "project_access": mode, "label": row.label}),
+        json!({"public_key": row.public_key, "project_access": mode, "label": row.label, "class": row.key_class}),
     )
     .await?;
 
@@ -579,6 +672,8 @@ pub async fn poll(
         identity_id: Some(identity_id),
         email: Some(email),
         project_access: Some(mode.into()),
+        class: Some(row.key_class),
+        reused: false,
     }))
 }
 
@@ -618,6 +713,20 @@ mod tests {
             assert_eq!(&code[4..5], "-");
             assert_eq!(normalize_user_code(&code), Some(code));
         }
+    }
+
+    #[test]
+    fn key_class_defaults_to_person_and_refuses_others() {
+        assert_eq!(key_class(None).unwrap(), "person");
+        assert_eq!(key_class(Some("person")).unwrap(), "person");
+        assert_eq!(key_class(Some("agent")).unwrap(), "agent");
+        assert!(key_class(Some("admin")).is_err());
+    }
+
+    /// dynodoc-cli's `login::key_fingerprint` has the same vector: page and terminal agree.
+    #[test]
+    fn fingerprint_vector() {
+        assert_eq!(key_fingerprint(&"ab".repeat(32)), "271a-413b-d339-c570");
     }
 
     #[test]
