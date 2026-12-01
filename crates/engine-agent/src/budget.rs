@@ -19,6 +19,10 @@ use engine_shared::NodeId;
 pub const DEFAULT_MAX_BYTES: usize = 16_000;
 pub const MIN_MAX_BYTES: usize = 500;
 pub const MAX_MAX_BYTES: usize = 64_000;
+/// The `max_bytes` cap of the read tools (`read`, `blocks`, `cells`, `slides`): one block at
+/// the 100,000-character write limit (`grammar::MAX_TEXT_SCALARS`) in four-byte characters
+/// is 400,000 bytes, and this leaves room for escapes, its ref line and the header (#189).
+pub const READ_MAX_MAX_BYTES: usize = 512_000;
 pub const DIFF_DEFAULT_MAX_BYTES: usize = 8_000;
 pub const OUTLINE_DEFAULT_LIMIT: usize = 200;
 pub const OUTLINE_MAX_LIMIT: usize = 1_000;
@@ -36,12 +40,28 @@ pub const MAX_QUERY_CHARS: usize = 200;
 
 /// Validate a caller-supplied `max_bytes` against the spec range (500 to 64,000).
 pub fn resolve_max_bytes(requested: Option<usize>, default: usize) -> Result<usize, AgentError> {
+    resolve_max_bytes_up_to(requested, default, MAX_MAX_BYTES)
+}
+
+/// [`resolve_max_bytes`] for the read tools: 500 to [`READ_MAX_MAX_BYTES`].
+pub fn resolve_read_max_bytes(
+    requested: Option<usize>,
+    default: usize,
+) -> Result<usize, AgentError> {
+    resolve_max_bytes_up_to(requested, default, READ_MAX_MAX_BYTES)
+}
+
+fn resolve_max_bytes_up_to(
+    requested: Option<usize>,
+    default: usize,
+    max: usize,
+) -> Result<usize, AgentError> {
     match requested {
         None => Ok(default),
         Some(n) if n < MIN_MAX_BYTES => Err(AgentError::BadRequest { field: "max_bytes" }),
-        Some(n) if n > MAX_MAX_BYTES => Err(AgentError::LimitExceeded {
+        Some(n) if n > max => Err(AgentError::LimitExceeded {
             field: "max_bytes",
-            limit: MAX_MAX_BYTES as u64,
+            limit: max as u64,
             value: n as u64,
         }),
         Some(n) => Ok(n),
@@ -342,6 +362,13 @@ mod tests {
         assert_eq!(resolve_max_bytes(None, 16_000), Ok(16_000));
         assert_eq!(resolve_max_bytes(Some(500), 1), Ok(500));
         assert_eq!(resolve_max_bytes(Some(64_000), 1), Ok(64_000));
+        assert!(resolve_max_bytes(Some(64_001), 1).is_err());
+        assert_eq!(resolve_read_max_bytes(Some(512_000), 1), Ok(512_000));
+        assert!(matches!(
+            resolve_read_max_bytes(Some(512_001), 1),
+            Err(AgentError::LimitExceeded { limit: 512_000, .. })
+        ));
+        assert!(resolve_read_max_bytes(Some(499), 1).is_err());
         assert!(matches!(
             resolve_max_bytes(Some(499), 1),
             Err(AgentError::BadRequest { .. })

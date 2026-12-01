@@ -8,7 +8,7 @@ The first release under the [consumer contract](docs/CONSUMER-CONTRACT.md). Ever
 below down to `0.1.0` shipped since 2026-09-22; the `engine-v0.1.0` tag (`bb007d6`,
 2026-11-28) marked the engine-admin split without a changelog section of its own.
 
-### Versions, conformance vectors and pull requests #153 to #190 - 2026-12-01
+### Versions, conformance vectors, pull requests #153 to #190 and backlog B1, B4, B9, B12 - 2026-12-01
 
 - Versioning policy and published wire vectors for other engines
   (`docs/CONSUMER-CONTRACT.md`, `tests/fixtures/conformance-v1.json`).
@@ -38,6 +38,19 @@ below down to `0.1.0` shipped since 2026-09-22; the `engine-v0.1.0` tag (`bb007d
   (#182) and large added blocks (#188), displayed titles and sheet names match (#183),
   no `sum=inf` in the column profile (#184).
 - `.github/CODEOWNERS` removed (#190).
+- Agent `read` (`blocks`, `blocks:read`, `cells`, `slides`, MCP `read`) accepts
+  `max_bytes` up to 512,000, so one block at the 100,000-character write limit, even in
+  four-byte characters, is read whole (#189). Other tools keep 64,000. The MCP
+  backend's response cap follows the read cap; discovery reports `read_max_bytes`.
+- A written expression field (`relevance`, `constraint`, `calculation`,
+  `required_expression`) may not name an empty variable `${}` (#159). Replay and
+  integrity accept stored expressions unchanged.
+- Node lineage across documents (decision 044, backlog B4): pure
+  `relocation::origin`/`derived` (WebAssembly `relocationOrigin`/`relocationDerived`),
+  a `lineage` walk over any `History`, and `GET /projects/{id}/nodes/{node}/lineage`.
+  Recomputed from signed records and states; nothing stored, no migration.
+- The SSE test asserts that a write pushes its event (within 2 s, no polling) instead
+  of 100 ms of wall clock; it runs and blocks on every platform again.
 
 
 ### vsss-rs 6 for the escrow ceremony - 2026-11-29

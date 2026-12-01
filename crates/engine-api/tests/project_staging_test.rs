@@ -2577,6 +2577,7 @@ async fn v4_relocations_are_rechecked_and_reviewed_merges_bind_their_resolution_
             position: "a3".into(),
         },
     };
+    let spec_id = spec.id();
     let states = BTreeMap::from([(report, source.clone()), (appendix, dest.clone())]);
     let (moved_files, records, written) =
         relocation::plan_commit(&files, &[spec], &BTreeMap::new(), states)
@@ -2598,7 +2599,36 @@ async fn v4_relocations_are_rechecked_and_reviewed_merges_bind_their_resolution_
     let address = forged.verify().unwrap();
     let (status, _) = request(&app, "POST", &commits, &login, json!({"address":address})).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    publish_commit(&app, &login, project_id, &sign(moved)).await;
+    let moved_at = publish_commit(&app, &login, project_id, &sign(moved)).await;
+
+    // Lineage (decision 044): the moved item's derived id leads back to n1 in the report.
+    let derived = relocation::dest_id(&spec_id, &engine_shared::NodeId("n1".into())).0;
+    let lineage = ok(
+        &app,
+        "GET",
+        &format!(
+            "/projects/{project_id}/nodes/{derived}/lineage?document={appendix}&head={moved_at}"
+        ),
+        &login,
+        Value::Null,
+    )
+    .await;
+    let steps = lineage["steps"].as_array().unwrap();
+    assert_eq!(steps.len(), 1, "{lineage}");
+    assert_eq!(steps[0]["kind"], "move");
+    assert_eq!(steps[0]["from_node"], "n1");
+    assert_eq!(steps[0]["from_document"], report.to_string());
+    assert_eq!(steps[0]["to_node"], derived.as_str());
+    // A node the move did not carry has no history.
+    let none = ok(
+        &app,
+        "GET",
+        &format!("/projects/{project_id}/nodes/B/lineage?document={appendix}&head={moved_at}"),
+        &login,
+        Value::Null,
+    )
+    .await;
+    assert_eq!(none["steps"], json!([]));
 
     // A v4 merge of two page-setup edits of the appendix, under review.
     let setup_edit = |page_setup: Value| {

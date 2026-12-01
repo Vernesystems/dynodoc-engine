@@ -36,7 +36,7 @@ pub use invariants::{check_invariants, InvariantViolation};
 /// The `current_fields` keys whose string values are reference-bearing expressions
 /// (docs/21 item 2: relevance, constraint, calculation). All are scanned for `${var}`
 /// references and parsed for the richer type/choice checks.
-const EXPRESSION_FIELDS: [&str; 4] = [
+pub(crate) const EXPRESSION_FIELDS: [&str; 4] = [
     "relevance",
     "constraint",
     "calculation",
@@ -324,6 +324,23 @@ fn walk_numeric(
 /// This is the ODK/XLSForm reference convention, not a full expression parse: stage
 /// 16 only needs the *set of referenced variables*. A complete expression grammar
 /// (operator validation, type checking) is later hardening, not the deploy gate.
+/// Whether `expr` holds a `${}` with no variable name (only whitespace). Writes refuse it
+/// (#159); stored expressions that already hold one keep validating as before.
+pub fn has_empty_var_ref(expr: &str) -> bool {
+    let mut rest = expr;
+    while let Some(i) = rest.find("${") {
+        rest = &rest[i + 2..];
+        let Some(end) = rest.find('}') else {
+            return false;
+        };
+        if rest[..end].trim().is_empty() {
+            return true;
+        }
+        rest = &rest[end + 1..];
+    }
+    false
+}
+
 pub fn extract_var_refs(expr: &str) -> Vec<String> {
     let mut refs = Vec::new();
     let mut seen = BTreeSet::new();

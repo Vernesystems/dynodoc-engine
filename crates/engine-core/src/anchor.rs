@@ -526,7 +526,11 @@ mod tests {
         ) {
             let n = before.chars().count() as u32;
             let (start, end) = (a.min(b).min(n), a.max(b).min(n));
-            let patch = make_patch(&para(&before), &para(&after)).unwrap();
+            // `make_patch` refuses a patch whose replay would not equal `after` (to an
+            // empty paragraph, for one); only verified patches move anchors.
+            let patch = make_patch(&para(&before), &para(&after));
+            prop_assume!(patch.is_some());
+            let patch = patch.unwrap();
             prop_assume!(patch.edits.iter().all(|e| matches!(e, RichTextEdit::Text { path, .. } if path.is_empty())));
             let ops: Vec<TextOp> = patch.edits.iter().flat_map(|e| match e {
                 RichTextEdit::Text { ops, .. } => ops.clone(),

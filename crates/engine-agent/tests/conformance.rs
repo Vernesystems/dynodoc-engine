@@ -676,11 +676,13 @@ fn boundary_budget_is_exact() {
             AgentError::BadRequest { field: "max_bytes" }
         );
     }
+    // A read takes up to 512,000 (one block at the write limit, #189).
+    assert!(rd(512_000).is_ok());
     assert!(matches!(
-        rd(64_001).unwrap_err(),
+        rd(512_001).unwrap_err(),
         AgentError::LimitExceeded {
-            limit: 64_000,
-            value: 64_001,
+            limit: 512_000,
+            value: 512_001,
             ..
         }
     ));

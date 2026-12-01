@@ -537,7 +537,7 @@ async fn every_route_reads_a_document_a_workbook_and_a_deck(pool: PgPool) {
     assert_eq!(d["dct"], "dd/1");
     assert_eq!(d["mcp"], Value::Null);
     assert_eq!(d["scopes"], json!(["content:read"]));
-    assert_eq!(d["limits"]["read_max_bytes"], 64000);
+    assert_eq!(d["limits"]["read_max_bytes"], 512000);
     assert_eq!(d["capabilities"]["calc"], "none");
     assert_eq!(d["http"]["base"], "http://test.local");
 
@@ -1248,7 +1248,7 @@ async fn budgets_truncate_and_cursors_continue_at_their_own_revision(pool: PgPoo
             "max_bytes",
         ),
         (
-            format!("{blocks}?refs=ABCD&max_bytes=64001"),
+            format!("{blocks}?refs=ABCD&max_bytes=512001"),
             413,
             "max_bytes",
         ),

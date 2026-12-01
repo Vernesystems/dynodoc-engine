@@ -136,7 +136,8 @@
         },
         "max_bytes": {
           "default": 16000,
-          "maximum": 64000,
+          "description": "A block is never split: raise this (up to 512000) for one very large block.",
+          "maximum": 512000,
           "minimum": 500,
           "type": "integer"
         },

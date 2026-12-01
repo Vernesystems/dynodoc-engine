@@ -30,8 +30,8 @@ jobs:
           --health-retries 10
     env:
       DATABASE_URL: postgres://dynodoc:dynodoc@127.0.0.1:5432/dynodoc
-      # Tests create/drop databases. Keep this work from competing with the
-      # existing 100 ms SSE acceptance check; this is not a load benchmark.
+      # Tests create/drop databases; run them one at a time. This is not a load
+      # benchmark.
       RUST_TEST_THREADS: 1
       # Debug information is most of a test build's size and nothing here reads it.
       CARGO_INCREMENTAL: "0"

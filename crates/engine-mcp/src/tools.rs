@@ -320,7 +320,7 @@ fn build(tool: Tool, write: bool) -> Value {
                     "fmt": {"type": "string", "enum": ["plain", "md"], "default": "plain", "description": "md shows bold/italic/links."},
                     "have": {"type": "object", "additionalProperties": {"type": "string"}},
                     "rev": {"type": "integer", "description": "Read an earlier revision."},
-                    "max_bytes": {"type": "integer", "minimum": 500, "maximum": 64000, "default": 16000},
+                    "max_bytes": {"type": "integer", "minimum": 500, "maximum": 512000, "default": 16000, "description": "A block is never split: raise this (up to 512000) for one very large block."},
                     "cursor": {"type": "string"}
                 },
                 "required": ["file"],

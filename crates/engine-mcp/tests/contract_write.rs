@@ -38,9 +38,10 @@ fn the_read_only_profile_is_the_default_and_byte_for_byte_what_it_was() {
         serde_json::from_str(include_str!("golden/read_only_tools.json")).unwrap();
     let now = Profile::read_only().definitions();
     let as_text = |v: &Vec<Value>| serde_json::to_string(v).unwrap();
-    // Decision 026 added one read tool, `memory` (spec 7.10), after the six; they are unchanged.
+    // Decision 026 added one read tool, `memory` (spec 7.10), after the six; they are unchanged
+    // except `read`'s `max_bytes`, raised to 512,000 for one block at the write limit (#189).
     assert_eq!(as_text(&now[..6].to_vec()), as_text(&before));
-    assert_eq!(as_text(&before).len(), 4_990);
+    assert_eq!(as_text(&before).len(), 5_083);
     assert_eq!(now[6]["name"], "memory");
     assert_eq!(now.len(), 7);
     let names: Vec<&str> = Profile::read_only()

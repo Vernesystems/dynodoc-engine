@@ -82,6 +82,20 @@ pub fn merge_text(base: &str, team: &str, draft: &str) -> Result<String, JsError
     js(engine::merge_text(base, team, draft))
 }
 
+/// The source node a relocated node was derived from (`null` when the record did not derive
+/// it), given the relocation record and the source state before it.
+#[wasm_bindgen(js_name = relocationOrigin)]
+pub fn relocation_origin(record: &str, source: &str, node: &str) -> Result<String, JsError> {
+    js(engine::relocation_origin(record, source, node))
+}
+
+/// The id a source node got from a relocation record, or `null` when the record did not
+/// carry it.
+#[wasm_bindgen(js_name = relocationDerived)]
+pub fn relocation_derived(record: &str, source: &str, node: &str) -> Result<String, JsError> {
+    js(engine::relocation_derived(record, source, node))
+}
+
 /// The v2 typed objects and root of a document state, for a project commit.
 #[wasm_bindgen(js_name = writeState)]
 pub fn write_state(document: &str, state: &str) -> Result<String, JsError> {

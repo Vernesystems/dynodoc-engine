@@ -57,16 +57,15 @@ Earlier runs of the same workflow that informed the fixes below:
 
 ## Excluded or different in CI, and why
 
-- **`sse_delivers_a_new_event_within_100ms`** (`crates/engine-api/tests/api_test.rs`) asserts
-  that a server-sent event arrives within 100 ms. It is a latency check, not a
-  behaviour check, and it is not weakened. It is excluded from the blocking run with
-  `--skip` on Windows x86-64, Windows aarch64 and macOS x86-64, and run again alone in a
-  non-blocking step whose PASSED or FAILED is written to the job summary. Measured so
-  far: `windows-latest` failed in every recorded run (3 of 3 runs), `windows-11-arm` failed in
-  every recorded run (2 of 2 runs), `macos-15-intel` failed once in four runs, while
-  `ubuntu-24.04-arm` and `macos-latest` passed it in every run (6 and 5 blocking
-  runs), so it still runs and blocks there. If it fails on one of those two, add
-  `skip_sse` for that matrix entry rather than editing the test.
+- **`sse_pushes_a_new_event_without_polling`** (`crates/engine-api/tests/api_test.rs`)
+  runs and blocks on every platform. Until December 2026 it was
+  `sse_delivers_a_new_event_within_100ms` and asserted 100 ms of wall clock, which the
+  Windows runners failed in every recorded run and `macos-15-intel` failed once in four,
+  so those platforms skipped it. The 100 ms measured runner load, not behaviour: the
+  write path pushes the event through a broadcast, and the stream's only timers are the
+  30-second keepalive and the 60-second access recheck. The test now asserts the frame
+  arrives within 2 s, which only a push can meet, and prints the measured latency
+  without asserting it.
 - **Four `#[ignore]`d tests** are not run on any platform, `ci.yml` included: the key
   store test (run separately, see below), a compression measurement, planning a hundred
   thousand commits, and a million-leaf transparency property. They are listed as

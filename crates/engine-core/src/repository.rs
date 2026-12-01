@@ -45,7 +45,6 @@ pub mod receipt_journal;
 mod records;
 #[cfg(feature = "local")]
 pub mod recovery;
-#[cfg(feature = "local")]
 pub mod relocation;
 #[cfg(feature = "persistence")]
 pub mod server_authority;

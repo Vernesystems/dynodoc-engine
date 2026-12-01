@@ -13,13 +13,9 @@ name: engine-platforms
 #
 # Native OS keystore tests now run in Vernesystems/dynodoc-cli.
 #
-# The one skipped test: `sse_delivers_a_new_event_within_100ms` asserts that a server
-# sent event arrives within 100 ms. That is a latency check, not a behaviour check.
-# It has failed on the Windows runners and, once in four runs, on macOS x86-64 (an
-# Intel image); it passed every run on Linux aarch64 and macOS aarch64, where it still
-# runs and blocks. It is NOT weakened. On the platforms with skip_sse it is excluded
-# from the blocking run with `--skip` and run again in its own non-blocking step that
-# writes PASSED or FAILED to the job summary (see docs/PLATFORM-SUPPORT.md).
+# Every platform runs the whole suite. The SSE delivery test asserts that a write pushes
+# the event to a subscriber within 2 s (no polling); it used to assert 100 ms of wall
+# clock, which shared runners could not hold.
 
 on:
   push:
@@ -112,11 +108,9 @@ jobs:
           - arch: aarch64
             runner: macos-latest
             clippy: true
-            skip_sse: false
           - arch: x86-64
             runner: macos-15-intel
             clippy: false
-            skip_sse: true
     steps:
       - name: Runner details
         run: |
@@ -151,24 +145,12 @@ jobs:
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Test
         run: |
-          SKIP=()
-          if [ "${{ matrix.skip_sse }}" = "true" ]; then
-            SKIP=(--skip sse_delivers_a_new_event_within_100ms)
-          fi
-          cargo test --locked --workspace --no-fail-fast -- "${SKIP[@]}" 2>&1 | tee "$RUNNER_TEMP/test.log"
+          cargo test --locked --workspace --no-fail-fast 2>&1 | tee "$RUNNER_TEMP/test.log"
       - name: Test summary
         if: always()
         run: |
           [ -f "$RUNNER_TEMP/test.log" ] || { echo "no test log (an earlier step failed)"; exit 0; }
           awk '/^test result:/ {p+=$4; f+=$6; i+=$8} END {print "macOS ${{ matrix.arch }}: " p " passed, " f " failed, " i " ignored"}' "$RUNNER_TEMP/test.log" | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: SSE 100 ms timing test (recorded, not blocking)
-        if: ${{ !cancelled() && matrix.skip_sse }}
-        run: |
-          if cargo test --locked -p engine-api --test api_test sse_delivers_a_new_event_within_100ms; then
-            echo "SSE 100 ms timing test on ${{ matrix.runner }}: PASSED" | tee -a "$GITHUB_STEP_SUMMARY"
-          else
-            echo "SSE 100 ms timing test on ${{ matrix.runner }}: FAILED (not blocking)" | tee -a "$GITHUB_STEP_SUMMARY"
-          fi
       - name: OpenAPI consistency
         run: |
           target/debug/engine-admin openapi --out "$RUNNER_TEMP/openapi.yaml"
@@ -193,12 +175,10 @@ jobs:
             runner: windows-latest
             tier2: false
             clippy: true
-            skip_sse: true
           - arch: aarch64
             runner: windows-11-arm
             tier2: true
             clippy: false
-            skip_sse: true
     steps:
       - name: Check out with Windows line endings
         # Git for Windows checks out CRLF by default (core.autocrlf=true). Set it
@@ -254,24 +234,12 @@ jobs:
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Test
         run: |
-          SKIP=()
-          if [ "${{ matrix.skip_sse }}" = "true" ]; then
-            SKIP=(--skip sse_delivers_a_new_event_within_100ms)
-          fi
-          cargo test --locked --workspace --no-fail-fast -- "${SKIP[@]}" 2>&1 | tee "$RUNNER_TEMP/test.log"
+          cargo test --locked --workspace --no-fail-fast 2>&1 | tee "$RUNNER_TEMP/test.log"
       - name: Test summary
         if: always()
         run: |
           [ -f "$RUNNER_TEMP/test.log" ] || { echo "no test log (an earlier step failed)"; exit 0; }
-          awk '/^test result:/ {p+=$4; f+=$6; i+=$8} END {print "Windows ${{ matrix.arch }}: " p " passed, " f " failed, " i " ignored (sse timing test skipped)"}' "$RUNNER_TEMP/test.log" | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: SSE 100 ms timing test (recorded, not blocking)
-        if: ${{ !cancelled() && matrix.skip_sse }}
-        run: |
-          if cargo test --locked -p engine-api --test api_test sse_delivers_a_new_event_within_100ms; then
-            echo "SSE 100 ms timing test on ${{ matrix.runner }}: PASSED" | tee -a "$GITHUB_STEP_SUMMARY"
-          else
-            echo "SSE 100 ms timing test on ${{ matrix.runner }}: FAILED (not blocking)" | tee -a "$GITHUB_STEP_SUMMARY"
-          fi
+          awk '/^test result:/ {p+=$4; f+=$6; i+=$8} END {print "Windows ${{ matrix.arch }}: " p " passed, " f " failed, " i " ignored"}' "$RUNNER_TEMP/test.log" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: OpenAPI consistency
         if: ${{ !cancelled() }}
         run: |
