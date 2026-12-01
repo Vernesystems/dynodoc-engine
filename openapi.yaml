@@ -483,7 +483,7 @@ paths:
         '403':
           description: Denied by user
         '409':
-          description: Device limit reached or key already enrolled
+          description: Device limit reached, or the key is revoked, held by another account or enrolled with the other class
   /auth/cli-login/start:
     post:
       tags:
@@ -10201,8 +10201,12 @@ components:
       - label
       - public_key
       - fingerprint
+      - class
       - expires_at
       properties:
+        class:
+          type: string
+          description: '`person` or `agent`.'
         expires_at:
           type: string
           format: date-time
@@ -10515,6 +10519,11 @@ components:
       required:
       - status
       properties:
+        class:
+          type:
+          - string
+          - 'null'
+          description: '`person` or `agent`, once approved.'
         email:
           type:
           - string
@@ -10533,6 +10542,9 @@ components:
           type:
           - string
           - 'null'
+        reused:
+          type: boolean
+          description: True when the approving account already held this key (nothing was enrolled).
         status:
           type: string
     ProjectHistoryLogView:
@@ -10818,6 +10830,13 @@ components:
       required:
       - public_key
       properties:
+        class:
+          type:
+          - string
+          - 'null'
+          description: |-
+            `person` (the default) or `agent`: an AI agent's key, which can only ever hold the
+            content scopes, each granted per project in the browser.
         label:
           type:
           - string
