@@ -823,7 +823,14 @@ impl Strategy for SheetShift {
             .chain(draft.rows.keys())
             .collect();
         for id in ids {
-            for col in 0..team.columns.max(draft.columns) {
+            // Stored cells can lie beyond `columns` (`grids()` assumes 12 when a sheet
+            // has none); merge them too rather than keeping team's value unexamined.
+            let mut cols: std::collections::BTreeSet<u32> =
+                (0..team.columns.max(draft.columns)).collect();
+            for g in [&base, &team, &draft] {
+                cols.extend(g.rows.get(id).into_iter().flat_map(|r| r.keys().copied()));
+            }
+            for col in cols {
                 let get = |g: &Grid| g.rows.get(id).and_then(|r| r.get(&col)).cloned();
                 let (bc, tc, dc) = (get(&base), get(&team), get(&draft));
                 let v = if dc == bc || dc == tc {
@@ -971,5 +978,50 @@ mod tests {
         // Deleting either column leaves one cell that matches neither base cell.
         let side = grid(1, &[("r1", &["z"])]);
         assert_eq!(certify(&base, &side), Certificate::Ambiguous);
+    }
+
+    fn resolve_sheets(base: Value, team: Value, draft: Value) -> Resolved {
+        let params = BTreeMap::new();
+        let ctx = Context {
+            node: None,
+            node_type: "section",
+            field: "$structure",
+            aspect: Some(Aspect::Structure),
+            family: super::super::Family::Spreadsheet,
+            params: &params,
+            roles: None,
+            rank: &[],
+            marks: None,
+        };
+        SheetShift.resolve(
+            &Inputs {
+                base: &base,
+                team: &team,
+                draft: &draft,
+            },
+            &ctx,
+        )
+    }
+
+    #[test]
+    fn cells_beyond_the_declared_columns_still_merge() {
+        // `grids()` assumes 12 columns when a sheet has none, so stored cells can lie
+        // beyond `columns`; edits there were replaced by team's value (#157).
+        let sheet = |c0: &str, c5: &str| json!({"columns":2,"label":null,"rows":{"r":{"cell_0":c0,"cell_5":c5}}});
+        let r = resolve_sheets(sheet("a", "old"), sheet("TEAM", "old"), sheet("a", "DRAFT"));
+        assert_eq!(
+            r.outcome,
+            super::super::Outcome::Merged(sheet("TEAM", "DRAFT"))
+        );
+
+        let r = resolve_sheets(sheet("a", "old"), sheet("a", "TEAM"), sheet("a", "old"));
+        assert_eq!(r.outcome, super::super::Outcome::Merged(sheet("a", "TEAM")));
+
+        let r = resolve_sheets(sheet("a", "old"), sheet("a", "TEAM"), sheet("a", "DRAFT"));
+        assert_eq!(
+            r.outcome,
+            super::super::Outcome::Conflict(Reason::ELEMENT_DIFFERS)
+        );
+        assert_eq!(r.used.notes, ["r:cell_5"]);
     }
 }
