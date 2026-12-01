@@ -541,11 +541,13 @@ pub async fn poll(
 
     // A second `dynodoc login` with a key this account already holds: confirm it as it is.
     // The approval never changes its access mode or class (as an exact retry of POST /devices).
+    // No row lock: key rows never change (the runtime role may not lock them), and the request
+    // row above is already held; a racing enrolment of the same key loses on the unique key.
     let existing: Option<(Uuid, Uuid, bool, String, String)> = sqlx::query_as(
         "select k.id, k.identity_id, exists(select 1 from device_key_revocation r where r.key_id=k.id),
                 coalesce((select a.project_access from device_key_access a where a.key_id=k.id), 'granted'),
                 coalesce((select c.class from device_key_class c where c.key_id=k.id), 'person')
-         from device_signing_key k where k.public_key=$1 for update",
+         from device_signing_key k where k.public_key=$1",
     )
     .bind(&row.public_key)
     .fetch_optional(&mut *tx)
