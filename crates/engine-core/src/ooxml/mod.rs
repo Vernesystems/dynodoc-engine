@@ -226,4 +226,29 @@ mod tests {
             assert_eq!(got[4].text, "box");
         }
     }
+
+    #[test]
+    fn tab_stop_definitions_are_not_tab_characters() {
+        // `w:tabs` in paragraph properties defines tab stops; only a run's `w:tab` is
+        // a tab character (#156).
+        let xml = concat!(
+            r#"<w:document xmlns:w="x"><w:body>"#,
+            r#"<w:p><w:pPr><w:tabs><w:tab w:val="left" w:pos="720"/>"#,
+            r#"<w:tab w:val="right" w:pos="9000"/></w:tabs></w:pPr>"#,
+            r#"<w:r><w:t>Hello</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:tabs><w:tab w:val="left" w:pos="720"/></w:tabs></w:pPr>"#,
+            r#"<w:r><w:t>a</w:t><w:tab/><w:t>b</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:tabs/></w:pPr><w:r><w:tab/><w:t>c</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        for step in [1, 13, xml.len()] {
+            let mut body = Body::default();
+            let chunks: Vec<&[u8]> = xml.as_bytes().chunks(step).collect();
+            for (i, chunk) in chunks.iter().enumerate() {
+                body.feed(chunk, i + 1 == chunks.len()).unwrap();
+            }
+            let texts: Vec<String> = body.take().into_iter().map(|p| p.text).collect();
+            assert_eq!(texts, ["Hello", "a\tb", "\tc"], "step {step}");
+        }
+    }
 }
