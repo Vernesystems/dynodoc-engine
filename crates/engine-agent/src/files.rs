@@ -91,9 +91,12 @@ pub fn files(
         .filter(|e| opts.project.is_none_or(|p| p == e.project_id))
         .filter(|e| opts.kind.is_none_or(|k| k == e.kind))
         .filter(|e| {
-            needle
-                .as_ref()
-                .is_none_or(|n| e.title.to_lowercase().contains(n))
+            // Titles are shown sanitised (hidden characters removed), so match that text as
+            // well as the raw title.
+            needle.as_ref().is_none_or(|n| {
+                e.title.to_lowercase().contains(n)
+                    || crate::escape::sanitize(&e.title).to_lowercase().contains(n)
+            })
         })
         .collect();
     list.sort_by(|a, b| (&a.title, a.id.0).cmp(&(&b.title, b.id.0)));
