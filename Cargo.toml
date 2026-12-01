@@ -76,7 +76,7 @@ zeroize = "1"
 # Encrypted projects (decision 035): RFC 9180 HPKE base mode with DHKEM(X25519, HKDF-SHA256)
 # and AES-256-GCM for key grants and sealed relay answers; ring has no static X25519 keys.
 # Pure Rust (RustCrypto x25519-dalek, aes-gcm, hkdf). rand_core supplies the OS generator.
-hpke = { version = "0.12", default-features = false, features = ["alloc", "x25519"] }
+hpke = { version = "0.15", default-features = false, features = ["alloc", "x25519"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
 # Shamir secret sharing over GF(2^8) for the escrow ceremony (decision 041): maintained,
 # constant time, Apache-2.0 OR MIT. Since 6.0 it takes a rand_core 0.10 CryptoRng, not the
