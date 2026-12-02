@@ -7438,6 +7438,29 @@ paths:
       - paseto: []
       - device_session:
         - history:read
+  /projects/{id}/revision:
+    get:
+      tags: []
+      operationId: revision
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Each accessible live file's event-chain head, the checkpoint state root at that head when one exists, and the content-addressed revision id
+          content:
+            application/json:
+              schema: {}
+        '409':
+          description: More live files than one vector holds
+      security:
+      - paseto: []
+      - device_session:
+        - project:read
   /projects/{id}/settings:
     post:
       tags: []
