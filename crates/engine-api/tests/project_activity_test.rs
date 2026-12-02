@@ -1103,7 +1103,10 @@ async fn project_revision_vector_is_one_snapshot_and_recomputable(pool: PgPool) 
         .map(|d| Uuid::parse_str(d["document_id"].as_str().unwrap()).unwrap())
         .collect();
     assert_eq!(listed, ids, "sorted by document id");
-    let empty_row = docs.iter().find(|d| d["document_id"] == empty.to_string()).unwrap();
+    let empty_row = docs
+        .iter()
+        .find(|d| d["document_id"] == empty.to_string())
+        .unwrap();
     assert_eq!(empty_row["head_seq"], 0);
     assert_eq!(empty_row["chain_hash"], "0".repeat(64));
     assert!(docs.iter().all(|d| d["state_root"].is_null()), "{before}");
@@ -1183,7 +1186,13 @@ async fn project_revision_vector_is_one_snapshot_and_recomputable(pool: PgPool) 
     assert_eq!(row["state_root"], taken.root.as_str());
 
     // A file moved to the trash leaves the vector.
-    let (status, body) = post(&router, &format!("/documents/{two}/trash"), &maya, json!({"deleted":true})).await;
+    let (status, body) = post(
+        &router,
+        &format!("/documents/{two}/trash"),
+        &maya,
+        json!({"deleted":true}),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let (_, trashed) = get(&router, &uri, &sam).await;
     assert_eq!(trashed["documents"].as_array().unwrap().len(), 2);

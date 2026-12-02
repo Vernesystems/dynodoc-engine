@@ -309,5 +309,7 @@ async fn watch(
     Ok(Json(json!({"level":p.level})))
 }
 #[derive(utoipa::OpenApi)]
-#[openapi(paths(list, create, detail, files, requests, drafts, revision, settings, watch))]
+#[openapi(paths(
+    list, create, detail, files, requests, drafts, revision, settings, watch
+))]
 pub struct ProjectsApi;

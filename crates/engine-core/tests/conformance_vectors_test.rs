@@ -97,8 +97,7 @@ fn range_anchors_move_through_text_ops() {
 
 #[test]
 fn project_revision_ids() {
-    let v: Value =
-        serde_json::from_str(include_str!("fixtures/project-revision-v1.json")).unwrap();
+    let v: Value = serde_json::from_str(include_str!("fixtures/project-revision-v1.json")).unwrap();
     let uuid = |value: &Value| Uuid::parse_str(value.as_str().unwrap()).unwrap();
     for case in v["revisions"].as_array().unwrap() {
         let heads: Vec<engine_core::project_revision::Head> = case["heads"]
