@@ -94,3 +94,27 @@ fn range_anchors_move_through_text_ops() {
         );
     }
 }
+
+#[test]
+fn project_revision_ids() {
+    let v: Value =
+        serde_json::from_str(include_str!("fixtures/project-revision-v1.json")).unwrap();
+    let uuid = |value: &Value| Uuid::parse_str(value.as_str().unwrap()).unwrap();
+    for case in v["revisions"].as_array().unwrap() {
+        let heads: Vec<engine_core::project_revision::Head> = case["heads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| engine_core::project_revision::Head {
+                document: uuid(&h["document"]),
+                seq: h["seq"].as_u64().unwrap(),
+                chain_hash: ::hex::decode(h["chain_hash"].as_str().unwrap())
+                    .unwrap()
+                    .try_into()
+                    .unwrap(),
+            })
+            .collect();
+        let id = engine_core::project_revision::id(uuid(&case["project"]), &heads).unwrap();
+        assert_eq!(hex(&id), case["id"].as_str().unwrap(), "{}", case["name"]);
+    }
+}

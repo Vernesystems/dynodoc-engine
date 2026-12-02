@@ -1,0 +1,68 @@
+{
+  "schema": "dynodoc.engine.project-revision.v1",
+  "description": "Independent Python hashlib/struct vectors (gen_conformance_vectors.py); never regenerate to hide codec drift.",
+  "revisions": [
+    {
+      "name": "project without documents",
+      "project": "0190f2c4-7d3e-7a10-9c55-0123456789ab",
+      "heads": [],
+      "id": "10f96abe8916745a9b37387a55c4ad0243aad63547fc2f07531a2df29d8d5cb6"
+    },
+    {
+      "name": "one document without events",
+      "project": "0190f2c4-7d3e-7a10-9c55-0123456789ab",
+      "heads": [
+        {
+          "document": "7fffffff-0000-4000-8000-000000000003",
+          "seq": 0,
+          "chain_hash": "0000000000000000000000000000000000000000000000000000000000000000"
+        }
+      ],
+      "id": "e6fbcbf3fd1de04ed9863a9953ddc8b9a3565152f95b5187ded0623b98cfecdf"
+    },
+    {
+      "name": "three documents, listed out of byte order",
+      "project": "0190f2c4-7d3e-7a10-9c55-0123456789ab",
+      "heads": [
+        {
+          "document": "ffffffff-0000-4000-8000-000000000001",
+          "seq": 3,
+          "chain_hash": "b5ff665cb6188724d4b60af17093e3031a2dc335ab7823f21fd22eedda16e238"
+        },
+        {
+          "document": "7fffffff-0000-4000-8000-000000000003",
+          "seq": 0,
+          "chain_hash": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "document": "00000000-0000-4000-8000-000000000002",
+          "seq": 1,
+          "chain_hash": "5307e07718b158d0b4792511c766662437a41888923148e37ab8a6c71ba52791"
+        }
+      ],
+      "id": "21bc2755c8010acd015ff8f0e43074d07d65311f08ed3d33a55487c37bd957d0"
+    },
+    {
+      "name": "the same heads in another project",
+      "project": "0190f2c4-7d3e-7a10-9c55-0123456789ac",
+      "heads": [
+        {
+          "document": "ffffffff-0000-4000-8000-000000000001",
+          "seq": 3,
+          "chain_hash": "b5ff665cb6188724d4b60af17093e3031a2dc335ab7823f21fd22eedda16e238"
+        },
+        {
+          "document": "7fffffff-0000-4000-8000-000000000003",
+          "seq": 0,
+          "chain_hash": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "document": "00000000-0000-4000-8000-000000000002",
+          "seq": 1,
+          "chain_hash": "5307e07718b158d0b4792511c766662437a41888923148e37ab8a6c71ba52791"
+        }
+      ],
+      "id": "dfc1324a91a706e3810c92e9d81547fa99d0e12ea991d16cd92624ee7a353dfa"
+    }
+  ]
+}

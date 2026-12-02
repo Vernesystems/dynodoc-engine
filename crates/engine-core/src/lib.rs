@@ -43,6 +43,7 @@ pub mod ooxml;
 pub mod ops;
 #[cfg(feature = "persistence")]
 pub mod projection;
+pub mod project_revision;
 pub mod repository;
 pub mod richtext;
 pub mod shared_checkpoint;
