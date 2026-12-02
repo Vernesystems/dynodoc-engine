@@ -528,8 +528,8 @@ impl utoipa::Modify for WorkspaceDocs {
                     .build(),
             ),
         );
-        // Scopes are role names (OpenAPI 3.1): `project:read`, `history:read`,
-        // `history:write` and `history:review`. Only the allow-listed project
+        // Scopes are role names (OpenAPI 3.1): `project:read`, `events:read`,
+        // `history:read`, `history:write` and `history:review`. Only the allow-listed project
         // operations list it.
         components.add_security_scheme(
             "device_session",

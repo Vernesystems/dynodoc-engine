@@ -69,15 +69,25 @@ pub async fn verify(
     auth: AuthContext,
     Path(id): Path<Uuid>,
 ) -> Result<Response, ApiError> {
+    verify_as(&state, id, auth.identity_id).await
+}
+
+/// The verification answer for `identity` (a document member). Shared with the
+/// project-prefixed route `GET /projects/{id}/documents/{document}/verify` (decision 045).
+pub(crate) async fn verify_as(
+    state: &AppState,
+    id: Uuid,
+    identity: Uuid,
+) -> Result<Response, ApiError> {
     let document_id = DocumentId(id);
-    require_role(&state.pool, document_id, IdentityId(auth.identity_id)).await?;
+    require_role(&state.pool, document_id, IdentityId(identity)).await?;
     if !doc_store::document_exists(&state.pool, document_id).await? {
         return Err(ApiError::NotFound);
     }
 
     let _budget = state
         .workloads
-        .document(&mut *state.pool.acquire().await?, auth.identity_id, id)
+        .document(&mut *state.pool.acquire().await?, identity, id)
         .await?;
     let result =
         match engine_core::snapshot_verification::verify_document(&state.pool, document_id, false)

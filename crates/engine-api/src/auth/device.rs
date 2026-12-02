@@ -28,8 +28,13 @@ use crate::{error::ApiError, AppState};
 pub trait Need: Send + Sync + 'static {
     const SCOPE: &'static str;
 }
-/// `GET /projects/:id/files`, `/activity` and `/revision`.
+/// `GET /projects/:id/files`, `/activity`, `/revision`, `/change-requests`, `/drafts`, and a
+/// file's `/documents/:document/verify` (decision 045).
 pub struct ProjectRead;
+/// A file's full event history, `GET /projects/:id/documents/:document/events` (decision
+/// 045). It shows the file's content, including text deleted later, so `all` mode never
+/// covers it (see `key_reaches`).
+pub struct EventsRead;
 /// Published commits, objects, refs, reviews, receipts, authority and storage reads.
 pub struct HistoryRead;
 /// Private staging, publication and ref advancement.
@@ -39,6 +44,9 @@ pub struct HistoryWrite;
 pub struct HistoryReview;
 impl Need for ProjectRead {
     const SCOPE: &'static str = "project:read";
+}
+impl Need for EventsRead {
+    const SCOPE: &'static str = "events:read";
 }
 impl Need for HistoryRead {
     const SCOPE: &'static str = "history:read";
@@ -55,9 +63,17 @@ impl Need for HistoryReview {
 /// `all` mode may; a `granted` key (also a key with no access row at all) needs an
 /// active grant that lists every scope. Shared by the request extractor, the
 /// account lock and issuance so they can never disagree. The `all` mode never covers
-/// an agent scope: `content:*` always needs an explicit grant for the project.
+/// a scope that reads file content: `content:*` and `events:read` (decision 045) always
+/// need an explicit grant for the project.
+///
+/// The key's class is part of the answer, on every request and not only at issuance: an
+/// AI agent's key reaches only agent scopes and a person's key never does, whatever mode
+/// or grant rows the key has (a token with other claims, which only the service key could
+/// mint, is refused here).
 pub(crate) fn key_reaches(project: &str, scopes: &str) -> String {
-    format!("((coalesce((select a.project_access from device_key_access a where a.key_id=k.id),'granted')='all' and not ({scopes} && array['content:read','content:propose','content:submit']::text[])) or exists(select 1 from device_key_project_grant g where g.key_id=k.id and g.project_id={project} and g.revoked_at is null and (g.expires_at is null or g.expires_at>now()) and g.scopes @> {scopes}))")
+    let agent = engine_core::repository::device_session::AGENT_SCOPES.map(|s| format!("'{s}'"));
+    let agent = format!("array[{}]::text[]", agent.join(","));
+    format!("((case when exists(select 1 from device_key_class c where c.key_id=k.id and c.class='agent') then {scopes} <@ {agent} else not ({scopes} && {agent}) end) and ((coalesce((select a.project_access from device_key_access a where a.key_id=k.id),'granted')='all' and not ({scopes} && ({agent} || array['events:read']::text[]))) or exists(select 1 from device_key_project_grant g where g.key_id=k.id and g.project_id={project} and g.revoked_at is null and (g.expires_at is null or g.expires_at>now()) and g.scopes @> {scopes})))")
 }
 
 /// The caller of an allow-listed project route. Dereferences to [`AuthContext`]

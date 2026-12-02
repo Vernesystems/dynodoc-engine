@@ -100,12 +100,12 @@ fn current(challenge: &SessionChallenge, authority: Uuid, now_ms: i64) -> bool {
 struct ChallengeRequest {
     /// Lowercase hexadecimal Ed25519 public key of an enrolled device key.
     public_key: String,
-    /// One or more of `history:read`, `history:review`, `history:write`,
+    /// One or more of `events:read`, `history:read`, `history:review`, `history:write`,
     /// `project:read` (a person's key) or `content:read`, `content:propose`,
     /// `content:submit` (a key enrolled for an AI agent; the two sets never mix; the write
     /// scopes need `content:read` beside them, a preview shows text). A key
     /// that is not in `all` mode also needs an active grant for this project that lists
-    /// every scope, and an agent scope always does.
+    /// every scope, and an agent scope or `events:read` always does.
     scopes: Vec<String>,
 }
 
@@ -157,7 +157,7 @@ async fn challenge(
         });
     }
     let scopes = normalize_scopes(&input.scopes).map_err(|_| ApiError::BadRequest {
-        reason: "Choose one or more of history:read, history:review, history:write, project:read, or content:read, content:propose and content:submit for an agent key"
+        reason: "Choose one or more of events:read, history:read, history:review, history:write, project:read, or content:read, content:propose and content:submit for an agent key"
             .into(),
     })?;
     let now_ms = now_ms();

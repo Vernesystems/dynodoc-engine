@@ -1236,7 +1236,7 @@ paths:
             application/json:
               schema: {}
         '400':
-          description: Unknown mode, or all without confirm_all_projects
+          description: Unknown mode, all without confirm_all_projects, or all for an AI agent's key
         '401':
           description: Account sign-in required; a device token is refused
         '404':
@@ -5513,6 +5513,8 @@ paths:
               schema: {}
       security:
       - paseto: []
+      - device_session:
+        - project:read
   /projects/{id}/contributors:
     get:
       tags: []
@@ -5598,6 +5600,110 @@ paths:
                 $ref: '#/components/schemas/ChallengeResponse'
         '400':
           description: Invalid key or scopes
+  /projects/{id}/documents/{document}/events:
+    get:
+      tags: []
+      summary: |-
+        `GET /documents/{document}/events` for a file inside this project, readable with an
+        `events:read` device session (the file's content history, so never by `all` mode alone);
+        the document routes themselves keep the account login.
+      operationId: document_events
+      parameters:
+      - name: id
+        in: path
+        description: Project id
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: document
+        in: path
+        description: A file inside the project
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: from_seq
+        in: query
+        description: Lowest seq to return
+        required: false
+        schema:
+          type: integer
+          format: int64
+      - name: to_seq
+        in: query
+        description: Highest seq to return
+        required: false
+        schema:
+          type: integer
+          format: int64
+      - name: cursor
+        in: query
+        description: Opaque pagination cursor
+        required: false
+        schema:
+          type: string
+      - name: limit
+        in: query
+        description: Page size (1..=1000)
+        required: false
+        schema:
+          type: integer
+          format: int64
+      responses:
+        '200':
+          description: A page of the file's events, `{ items, next_cursor }`, as on /documents/{id}/events
+          content:
+            application/json:
+              schema: {}
+        '400':
+          description: Invalid cursor
+        '403':
+          description: Not a current project member, or the token or key lacks events:read
+        '404':
+          description: No live file with this id in this project
+      security:
+      - paseto: []
+      - device_session:
+        - events:read
+  /projects/{id}/documents/{document}/verify:
+    get:
+      tags: []
+      summary: |-
+        `GET /documents/{document}/verify` for a file inside this project, readable with a
+        `project:read` device session; the document routes themselves keep the account login.
+      operationId: document_verify
+      parameters:
+      - name: id
+        in: path
+        description: Project id
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: document
+        in: path
+        description: A file inside the project
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Verification result, as on /documents/{id}/verify (private, no-store)
+          content:
+            application/json:
+              schema: {}
+        '403':
+          description: Not a current project member, or the token or key lacks project:read
+        '404':
+          description: No live file with this id in this project
+        '429':
+          description: Too many document workloads for this person or project
+      security:
+      - paseto: []
+      - device_session:
+        - project:read
   /projects/{id}/drafts:
     get:
       tags: []
@@ -5623,6 +5729,8 @@ paths:
               schema: {}
       security:
       - paseto: []
+      - device_session:
+        - project:read
   /projects/{id}/e2ee:
     get:
       tags: []
@@ -9488,12 +9596,12 @@ components:
           items:
             type: string
           description: |-
-            One or more of `history:read`, `history:review`, `history:write`,
+            One or more of `events:read`, `history:read`, `history:review`, `history:write`,
             `project:read` (a person's key) or `content:read`, `content:propose`,
             `content:submit` (a key enrolled for an AI agent; the two sets never mix; the write
             scopes need `content:read` beside them, a preview shows text). A key
             that is not in `all` mode also needs an active grant for this project that lists
-            every scope, and an agent scope always does.
+            every scope, and an agent scope or `events:read` always does.
       additionalProperties: false
     ChallengeResponse:
       type: object
@@ -9833,8 +9941,9 @@ components:
           items:
             type: string
           description: |-
-            A person's key: one or more of `project:read`, `history:read`, `history:write`,
-            `history:review`. An agent key: `content:read`, alone or with `content:propose` and
+            A person's key: one or more of `project:read`, `events:read`, `history:read`,
+            `history:write`, `history:review` (`events:read` reads a file's whole edit history and
+            is never covered by `all` mode, so only a grant gives it). An agent key: `content:read`, alone or with `content:propose` and
             `content:submit` (which imply neither each other nor the read scope, but need it: a
             preview shows the text it changes). The two sets never mix.
       additionalProperties: false

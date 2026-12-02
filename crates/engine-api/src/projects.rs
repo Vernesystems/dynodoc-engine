@@ -1,7 +1,7 @@
 //! Invite-only repositories. Unsubmitted drafts remain private to their creator.
 use crate::{
     auth::{
-        device::{ProjectAuth, ProjectRead},
+        device::{EventsRead, ProjectAuth, ProjectRead},
         AuthContext,
     },
     error::ApiError,
@@ -28,6 +28,14 @@ pub fn router() -> Router<AppState> {
         .route("/projects/{id}/revision", get(revision))
         .route("/projects/{id}/settings", post(settings))
         .route("/projects/{id}/watch", post(watch))
+        .route(
+            "/projects/{id}/documents/{document}/events",
+            get(document_events),
+        )
+        .route(
+            "/projects/{id}/documents/{document}/verify",
+            get(document_verify),
+        )
 }
 fn bad(reason: &str) -> ApiError {
     ApiError::BadRequest {
@@ -179,20 +187,21 @@ async fn files(
 ) -> Result<Json<Value>, ApiError> {
     page(&s, id, a.identity_id, p.offset, "files").await
 }
-#[utoipa::path(get, path="/projects/{id}/change-requests", params(("id"=Uuid,Path),("offset"=Option<i64>,Query)), security(("paseto"=[])), responses((status=200,description="Submitted requests across files",body=Value)))]
+// A device session with `project:read` reads both lists as the same person (decision 045).
+#[utoipa::path(get, path="/projects/{id}/change-requests", params(("id"=Uuid,Path),("offset"=Option<i64>,Query)), security(("paseto"=[]),("device_session"=["project:read"])), responses((status=200,description="Submitted requests across files",body=Value)))]
 async fn requests(
     State(s): State<AppState>,
     Path(id): Path<Uuid>,
-    a: AuthContext,
+    a: ProjectAuth<ProjectRead>,
     Query(p): Query<Page>,
 ) -> Result<Json<Value>, ApiError> {
     page(&s, id, a.identity_id, p.offset, "requests").await
 }
-#[utoipa::path(get, path="/projects/{id}/drafts", params(("id"=Uuid,Path),("offset"=Option<i64>,Query)), security(("paseto"=[])), responses((status=200,description="Only caller's private drafts",body=Value)))]
+#[utoipa::path(get, path="/projects/{id}/drafts", params(("id"=Uuid,Path),("offset"=Option<i64>,Query)), security(("paseto"=[]),("device_session"=["project:read"])), responses((status=200,description="Only caller's private drafts",body=Value)))]
 async fn drafts(
     State(s): State<AppState>,
     Path(id): Path<Uuid>,
-    a: AuthContext,
+    a: ProjectAuth<ProjectRead>,
     Query(p): Query<Page>,
 ) -> Result<Json<Value>, ApiError> {
     page(&s, id, a.identity_id, p.offset, "drafts").await
@@ -333,8 +342,73 @@ async fn watch(
     tx.commit().await?;
     Ok(Json(json!({"level":p.level})))
 }
+/// A project-prefixed file read (decision 045): the caller is a current member of `project`
+/// and `document` is a live file inside it. Otherwise `403` (not a member) or `404` (another
+/// project's file, a deleted file, no such file), so the route never confirms a file elsewhere.
+/// The document role and every other check stay with the shared read. Path-based guards
+/// (`e2ee::guard`, stream admission) match only `/documents/`: an alias for a guarded feature
+/// (ops, state, compare) must apply them itself; events and verify are not guarded.
+async fn project_document(
+    state: &AppState,
+    project: Uuid,
+    document: Uuid,
+    person: Uuid,
+) -> Result<(), ApiError> {
+    let mut db = state.pool.acquire().await?;
+    require(&mut db, project, person).await?;
+    let inside: bool = sqlx::query_scalar("select exists(select 1 from document where id=$1 and deleted_at is null and document_project(id)=$2)")
+        .bind(document)
+        .bind(project)
+        .fetch_one(&mut *db)
+        .await?;
+    if inside {
+        Ok(())
+    } else {
+        Err(ApiError::NotFound)
+    }
+}
+/// `GET /documents/{document}/events` for a file inside this project, readable with an
+/// `events:read` device session (the file's content history, so never by `all` mode alone);
+/// the document routes themselves keep the account login.
+#[utoipa::path(get, path="/projects/{id}/documents/{document}/events", params(("id"=Uuid,Path,description="Project id"),("document"=Uuid,Path,description="A file inside the project"),("from_seq"=Option<i64>,Query,description="Lowest seq to return"),("to_seq"=Option<i64>,Query,description="Highest seq to return"),("cursor"=Option<String>,Query,description="Opaque pagination cursor"),("limit"=Option<i64>,Query,description="Page size (1..=1000)")), security(("paseto"=[]),("device_session"=["events:read"])), responses((status=200,description="A page of the file's events, `{ items, next_cursor }`, as on /documents/{id}/events",body=Value),(status=400,description="Invalid cursor"),(status=403,description="Not a current project member, or the token or key lacks events:read"),(status=404,description="No live file with this id in this project")))]
+async fn document_events(
+    State(s): State<AppState>,
+    Path((id, document)): Path<(Uuid, Uuid)>,
+    a: ProjectAuth<EventsRead>,
+    Query(q): Query<crate::documents::routes::EventsQuery>,
+) -> Result<Json<crate::pagination::Page<engine_shared::Event>>, ApiError> {
+    project_document(&s, id, document, a.identity_id).await?;
+    let page = crate::documents::routes::events_page(&s, document, a.identity_id, q).await?;
+    // Checked again after the read: a file moved out or a membership removed meanwhile is not served.
+    project_document(&s, id, document, a.identity_id).await?;
+    Ok(page)
+}
+/// `GET /documents/{document}/verify` for a file inside this project, readable with a
+/// `project:read` device session; the document routes themselves keep the account login.
+#[utoipa::path(get, path="/projects/{id}/documents/{document}/verify", params(("id"=Uuid,Path,description="Project id"),("document"=Uuid,Path,description="A file inside the project")), security(("paseto"=[]),("device_session"=["project:read"])), responses((status=200,description="Verification result, as on /documents/{id}/verify (private, no-store)",body=Value),(status=403,description="Not a current project member, or the token or key lacks project:read"),(status=404,description="No live file with this id in this project"),(status=429,description="Too many document workloads for this person or project")))]
+async fn document_verify(
+    State(s): State<AppState>,
+    Path((id, document)): Path<(Uuid, Uuid)>,
+    a: ProjectAuth<ProjectRead>,
+) -> Result<axum::response::Response, ApiError> {
+    project_document(&s, id, document, a.identity_id).await?;
+    let verdict = crate::audit::verify_as(&s, document, a.identity_id).await?;
+    // Checked again after the read: a file moved out or a membership removed meanwhile is not served.
+    project_document(&s, id, document, a.identity_id).await?;
+    Ok(verdict)
+}
 #[derive(utoipa::OpenApi)]
 #[openapi(paths(
-    list, create, detail, files, requests, drafts, revision, settings, watch
+    list,
+    create,
+    detail,
+    files,
+    requests,
+    drafts,
+    revision,
+    settings,
+    watch,
+    document_events,
+    document_verify
 ))]
 pub struct ProjectsApi;

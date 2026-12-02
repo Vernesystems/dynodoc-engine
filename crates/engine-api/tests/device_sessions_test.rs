@@ -224,6 +224,8 @@ async fn issue_use_renew_replay_and_the_explicit_route_allow_list(pool: PgPool) 
     for uri in [
         format!("/projects/{p}/files"),
         format!("/projects/{p}/activity"),
+        format!("/projects/{p}/drafts"),
+        format!("/projects/{p}/change-requests"),
         format!("/projects/{p}/history/refs"),
         format!("/projects/{p}/history/authority"),
         format!("/projects/{p}/history/storage"),
@@ -256,6 +258,8 @@ async fn issue_use_renew_replay_and_the_explicit_route_allow_list(pool: PgPool) 
     // Another project, even one the account owns.
     for uri in [
         format!("/projects/{other}/files"),
+        format!("/projects/{other}/drafts"),
+        format!("/projects/{other}/change-requests"),
         format!("/projects/{other}/history/refs"),
     ] {
         assert_eq!(status_get(&app, &uri, &read).await, 403, "{uri}");
@@ -269,8 +273,6 @@ async fn issue_use_renew_replay_and_the_explicit_route_allow_list(pool: PgPool) 
         ("GET", "/projects".to_owned()),
         ("GET", format!("/projects/{p}")),
         ("GET", format!("/projects/{p}/contributors")),
-        ("GET", format!("/projects/{p}/drafts")),
-        ("GET", format!("/projects/{p}/change-requests")),
         ("POST", format!("/projects/{p}/settings")),
         ("POST", format!("/projects/{p}/watch")),
         ("GET", "/documents".to_owned()),
@@ -305,11 +307,14 @@ async fn issue_use_renew_replay_and_the_explicit_route_allow_list(pool: PgPool) 
         status_get(&app, &format!("/projects/{p}/files"), &read).await,
         200
     );
-    // History write scope is independent: this token cannot read project files.
-    assert_eq!(
-        status_get(&app, &format!("/projects/{p}/files"), &renewed).await,
-        403
-    );
+    // History write scope is independent: this token cannot read project files or lists.
+    for list in ["files", "drafts", "change-requests"] {
+        assert_eq!(
+            status_get(&app, &format!("/projects/{p}/{list}"), &renewed).await,
+            403,
+            "{list}"
+        );
+    }
     runtime.close().await;
 }
 
@@ -902,5 +907,100 @@ async fn non_members_get_a_uniform_403_before_any_history_lookup(pool: PgPool) {
     ] {
         assert_eq!(status_get(&app, &uri, &login).await, 404, "{uri}");
     }
+    runtime.close().await;
+}
+
+/// A one-block document in `project`, made through the account routes.
+async fn project_document(app: &Router, login: &str, project: Uuid) -> (Uuid, String) {
+    let (status, body) = call(
+        app,
+        "POST",
+        "/documents",
+        Some(login),
+        json!({"title":"Plan"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let doc: Uuid = serde_json::from_value(body["id"].clone()).unwrap();
+    let root = ulid::Ulid::generate().to_string();
+    let block = ulid::Ulid::generate().to_string();
+    let metadata = json!({"settings":{"kind":"document"}});
+    let uri = format!("/documents/{doc}/metadata");
+    assert_eq!(call(app, "POST", &uri, Some(login), metadata).await.0, 200);
+    let ops = json!([
+        {"type":"NodeCreated","node_id":root,"node_type":"form","pos":"000000","fields":{"label":"Plan"}},
+        {"type":"NodeCreated","node_id":block,"node_type":"item","parent_id":root,"pos":"00000000","fields":{"label":"Original"}}
+    ]);
+    let uri = format!("/documents/{doc}/batch");
+    let (status, body) = call(
+        app,
+        "POST",
+        &uri,
+        Some(login),
+        json!({"base_seq":0,"ops":ops}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let uri = format!("/documents/{doc}/location");
+    let (status, body) = call(app, "POST", &uri, Some(login), json!({"space_id":project})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    (doc, block)
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn project_read_lists_change_requests_and_own_drafts_as_the_same_person(pool: PgPool) {
+    let runtime = common::RuntimeDatabase::new(pool.clone()).await;
+    let app = router(runtime.pool.clone());
+    let (_owner, login) = actor(&runtime.pool, "owner").await;
+    let (editor, editor_login) = actor(&runtime.pool, "editor").await;
+    let p = project(&app, &login, "Review lists").await;
+    member(&runtime.pool, p, editor, "editor").await;
+    let (doc, block) = project_document(&app, &login, p).await;
+    // A private draft each, and one submitted change request from the editor.
+    for (who, name) in [(&login, "Owner private"), (&editor_login, "Editor private")] {
+        let uri = format!("/documents/{doc}/drafts");
+        let (status, body) = call(&app, "POST", &uri, Some(who), json!({"name":name})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    let edit = json!([{"type":"FieldEdited","node_id":block,"field":"label","value":"Proposed"}]);
+    let request = json!({"name":"Rename","base_seq":2,"ops":edit,"submit":true});
+    let uri = format!("/documents/{doc}/change-requests");
+    let (status, body) = call(&app, "POST", &uri, Some(&editor_login), request).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (device, _) = enroll(&app, &login, 7).await;
+    let read = token_for(&app, p, &device, &["project:read"]).await;
+    for list in ["drafts", "change-requests"] {
+        let uri = format!("/projects/{p}/{list}");
+        let (status, by_device) = call(&app, "GET", &uri, Some(&read), Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{list}: {by_device}");
+        let (_, by_login) = call(&app, "GET", &uri, Some(&login), Value::Null).await;
+        assert_eq!(
+            by_device, by_login,
+            "{list}: the device session is the same person"
+        );
+    }
+    let (_, drafts) = call(
+        &app,
+        "GET",
+        &format!("/projects/{p}/drafts"),
+        Some(&read),
+        Value::Null,
+    )
+    .await;
+    let names: Vec<&str> = drafts["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["Owner private"], "never another member's draft");
+    let uri = format!("/projects/{p}/change-requests");
+    let (_, requests) = call(&app, "GET", &uri, Some(&read), Value::Null).await;
+    assert_eq!(requests["items"].as_array().unwrap().len(), 1, "{requests}");
+    assert_eq!(requests["items"][0]["name"], "Rename");
+    // The offset check runs for a device session too.
+    let uri = format!("/projects/{p}/drafts?offset=-1");
+    assert_eq!(status_get(&app, &uri, &read).await, 400);
     runtime.close().await;
 }
