@@ -1,4 +1,4 @@
-# Project revision vector
+# Project revision vector and change feed
 
 2 December 2026, backlog item B3. A project's live documents each have their own
 hash-chained event log. The revision vector names one consistent position of all of them
@@ -75,3 +75,59 @@ pure function.
   restoring it changes the id, as it should.
 - The vector is the current one. A past vector is not stored; a consumer that needs it
   keeps the vector it read (the response is small: 56 bytes of input per file).
+
+## `GET /projects/{id}/stream` (backlog B5)
+
+One Server-Sent Events feed of every live file's events in the project, for an incremental
+consumer that would otherwise open one stream per file. Account logins of project members,
+as for `GET /documents/{id}/stream`; non-members receive 403.
+
+A project has no global event order: each file has its own chain. The position is therefore
+the vector of per-file sequences, sent as a **cursor token**:
+
+```text
+base64url, no padding ( 0x01 || for each file with seq > 0, in UUID byte order:
+                        file UUID (16 bytes) || seq as unsigned LEB128 )
+```
+
+A file absent from the token is at seq 0, so `AQ` (the empty vector) means "every file from
+its first event". The token is opaque to most clients; the format is written down so a
+client can build one from heads it already holds.
+
+Frames, in order:
+
+- `: connected` (a comment), at once.
+- `removed` (`{"document_id"}`) for a file in the resume cursor that is no longer a live,
+  readable, unsealed file of the project.
+- Event frames, as on the file stream: `event:` the event type, `data:` the event JSON with
+  `document_id` and `seq`. They carry no `id`.
+- `cursor` (`{"cursor": token}`, and the token as the SSE `id`) after the catch-up, and after
+  each burst of live events. Without a resume position, the first frame after `connected` is
+  the cursor of the current heads.
+
+Resume with `?since=<token>` or the `Last-Event-ID` header (what an `EventSource` sends: the
+last `cursor` frame's id). Every event after that cursor is sent, in seq order per file;
+events after it may be sent again, so a client keeps the highest seq it applied per file and
+skips repeats. A malformed token, or a seq past a file's head, is a 400.
+
+Live events arrive through the per-file channels (across replicas when event fan-out is on);
+a gap or a lagging channel is read from storage, so a slow reader loses nothing. Every 60
+seconds the login and project role are checked again and the file set is re-read: a file
+that joined is sent from its first event, a file that left gets a `removed` frame, and a file
+whose head is past the cursor (a write on another replica without fan-out) is caught up.
+
+The test `project_stream_resumes_without_loss_over_250_files` replays 250 files (1,000
+events) from `AQ`, resumes after 50 files changed while disconnected (exactly those 50
+events), resumes by `Last-Event-ID`, and receives a live push; it prints the timings.
+
+Limits:
+
+- A cursor names each file with seq > 0: about 18 bytes per file before base64, so roughly
+  6 KB for 250 files. Very large projects should resume with `?since=` from a client that
+  allows long URLs, or open the stream without a cursor after reading `GET .../revision`.
+- A stream holds one subscription per file, counted against the per-file limit of 100.
+- File metadata (titles, settings) is not in the feed; neither are drafts or change requests
+  before they merge.
+- Device sessions are not accepted, as for file streams. The MCP `resources.subscribe`
+  capability is not built yet: an agent key holds `content:*` scopes, not `project:read`,
+  so it needs an owner decision on how an agent observes project heads.
