@@ -815,7 +815,14 @@ async fn t2_authority_is_an_intersection_read_again_on_every_request(pool: PgPoo
 
     // A key in `all` mode never reaches a write scope without a grant; a person's key can
     // neither hold nor be issued one.
-    let broad = w.agent_key(&s.login, 21, Some("all")).await;
+    // An agent key can no longer be put in `all` mode; one left there from before still
+    // needs a grant.
+    let broad = w.agent_key(&s.login, 21, None).await;
+    sqlx::query("update device_key_access set project_access='all' where key_id=$1")
+        .bind(broad.key_id)
+        .execute(&w.runtime.owner)
+        .await
+        .unwrap();
     assert_eq!(
         w.open(&broad, w.project, &["content:read", "content:propose"])
             .await

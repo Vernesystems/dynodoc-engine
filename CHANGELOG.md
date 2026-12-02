@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### Terminal-client reads, `events:read` and the key-class re-check (decision 045) - 2026-12-02
+
+- `GET /projects/{id}/change-requests` and `/drafts` accept a `project:read` device session,
+  read as the same person.
+- `GET /projects/{id}/documents/{document}/verify` (`project:read`) and `.../events` (the new
+  person scope `events:read`), for a live file inside the token's project. `events:read`
+  reads the file's whole content history, so a key's `all` mode never covers it; only an
+  explicit grant gives it, and only to a person's key. Migration 0146 widens the scope
+  checks (additive).
+- `key_reaches` checks the key's class on every request: an AI agent's key reaches only
+  `content:*`, a person's key never does. `all` mode is refused for an agent key (400).
+- Ported from Vernesystems/dynodoc #35, #36 and #38.
+
 ### Project change feed (backlog B5) - 2026-12-02
 
 - `GET /projects/{id}/stream` (SSE, account logins of project members): every live file's

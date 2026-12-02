@@ -21,7 +21,7 @@ protects the file at rest and is described under "CLI" and in the format documen
 | Question | Decision |
 |---|---|
 | Long-lived credential | The device private key file only (unencrypted, or a `dynodoc-key-v1` encrypted file that the CLI unlocks with a passphrase or an OS keystore). The server stores the public key binding it already had (migration 33). No renewable secret, refresh token or token hash is stored for a device session. |
-| Short-lived credential | A Paseto v4.local access token, 1 hour, one project, a subset of four scopes (`project:read`, `history:read`, `history:write`, `history:review`). Not written to disk by the CLI. A key enrolled for an AI agent (schema 42) instead gets the agent scopes `content:read`, `content:propose` and `content:submit` (schema 44; the write scopes need `content:read` beside them), accepted only by the agent routes; see [the grants contract](DEVICE-KEY-GRANTS-API.md) and [AI agent connectors](AI-AGENT-CONNECTORS.md). |
+| Short-lived credential | A Paseto v4.local access token, 1 hour, one project, a subset of five scopes (`project:read`, `history:read`, `history:write`, `history:review`, and `events:read` from schema 146). Not written to disk by the CLI. A key enrolled for an AI agent (schema 42) instead gets the agent scopes `content:read`, `content:propose` and `content:submit` (schema 44; the write scopes need `content:read` beside them), accepted only by the agent routes; see [the grants contract](DEVICE-KEY-GRANTS-API.md) and [AI agent connectors](AI-AGENT-CONNECTORS.md). |
 | Renewal | Sign a new one-use challenge. Possession of the key is the only renewal factor, so key revocation ends renewal immediately. |
 | Who authorises a key for a project? | **The account holder, per project and scope, from an authenticated browser session** (schema 40). A key in `granted` mode (the default for every key enrolled from schema 40 on) can only be issued a session for a project with an active grant, and only for the granted scopes; the key holder no longer picks the reach. A key enrolled before schema 40 is `all` until its owner changes it: it keeps its old reach (every project the account can currently access). See "Per-project key grants". |
 | Token confusion | A distinct Paseto **implicit assertion** and footer, distinct claim names and a `typ` claim. Every existing validator passes no implicit assertion and so fails closed at the authentication tag. |
@@ -89,7 +89,8 @@ separating control and the tests prove the old verifier rejects the new token.
 
 | Scope | Routes (all under `/projects/{id}`, only for the token's own project) |
 |---|---|
-| `project:read` | `GET /files`, `GET /activity`, `GET /revision` |
+| `project:read` | `GET /files`, `GET /activity`, `GET /revision`, `GET /change-requests`, `GET /drafts` (the caller's own private drafts), `GET /documents/{document}/verify` (a live file inside the project); decision 045 |
+| `events:read` | `GET /documents/{document}/events` (a live file inside the project; decision 045, schema 146). Never covered by `all` mode |
 | `history:read` | `GET /history/commits/{address}`, `.../objects/{document}`, `.../objects/{document}/{object}`, `GET /history/refs`, `GET /history/reviews`, `GET /history/receipts`, `GET /history/authority`, `GET /history/storage` |
 | `history:write` | everything under `/staging/*`, `POST /history/commits`, `POST /history/commits/{address}/acknowledge`, `POST /history/refs` |
 | `history:review` | `POST /history/reviews` (an approval or a request for changes) |
@@ -100,10 +101,19 @@ its scopes in one place (`device_scopes` in `sync.rs`): `history:read` for
 plan/fetch/pull and `history:read history:write` for push. It has no review
 command, so it never asks for `history:review`; a command that records a review
 decision must ask for exactly that scope. A token is **never** accepted by: account/profile/device-enrollment routes,
-documents/ops/drafts/change requests, project detail/settings/members/drafts,
+documents/ops/drafts/change requests, project detail/settings/members,
 administration, connectors/provenance, `auth/*` (including refresh and logout),
 SSE streams or the public API. It confers no administrator, owner or member
 management right, and it cannot enroll, list or revoke keys.
+
+Project-prefixed file reads (decision 045, as split by the owner):
+`GET /projects/{id}/documents/{document}/verify` takes `project:read` (a verdict, no
+content) and `GET /projects/{id}/documents/{document}/events` takes `events:read` (the
+file's whole event history, which is its content). They give the same answers as the
+document routes for a live file inside the token's project. The handler checks
+current project membership (`403`), then that the file is live and inside the route
+project (`404`, so a file elsewhere is never confirmed), then the document role exactly
+as for a browser session. The `/documents/{id}/...` routes keep the account login.
 
 A browser logout does **not** end device sessions: the key, not a login, is their
 credential. Ending them is a key revocation (own Profile → Signing keys), account
@@ -160,7 +170,9 @@ granted. What it does not remove is listed under "Security caveats and not done"
 assertion, claims, scope `S`, **route `:id` equals token project** (a route
 without an `id` path parameter is refused), and in one query: identity not
 disabled/erased and `session_generation` equal to the token's, key row belongs to
-the identity and has no revocation row. The existing transaction helpers then
+the identity and has no revocation row, and the key's class matches the scope (an
+AI agent's key reaches only the agent scopes, a person's key never does; this holds
+even for a key in `all` mode or with a stray grant row). The existing transaction helpers then
 repeat the key check **after the account row lock** (`devices::account_lock`), so
 revocation, disable/erase and logout serialize with an in-flight request, and the
 project check is repeated in `authorize`. Role, space-ancestry share locks,
@@ -252,6 +264,15 @@ Source run on 12 October 2026 (Windows, restricted runtime role, PostgreSQL 16):
   disablement, generation change, administrator *revoke sessions*, uniform
   challenge shape and no writes on request, hourly/daily budgets and pruning, one
   audit row per issuance with no token material.
+- `engine-api/tests/device_document_reads_test.rs` (decision 045): the file events
+  (`events:read`) and verify (`project:read`) aliases give the same answers as the
+  person's login; each scope reads only its own route; a `project:read` grant made
+  before the scope existed and an `all`-mode key are never issued `events:read`; an
+  agent key cannot be granted it; the `/documents`
+  routes still refuse the token; another project's file, a missing, deleted or moved
+  file are `404`; a nested folder works; non-members get `403` with no existence
+  answer; history-only tokens, narrowed or revoked grants and removal from the project
+  (also with a direct file role) are refused on the next read.
 - `engine-cli` (real HTTP, restricted runtime): `keygen` exclusivity and
   loadability; refresh rotation with expired access token, atomic replacement, no
   temp files, retired secret, invalid secret leaves files intact; device sessions
@@ -316,8 +337,8 @@ What remains after schema 40, precisely:
 - **`all` keys keep account-wide reach.** Keys enrolled before schema 40 are `all`
   until their owner switches them; the profile should say so. Anyone with such a
   file can still open any project the account can reach, with any scope the role
-  allows, including `history:review`. A key enrolled with `project_access: "all"`
-  is the same.
+  allows, including `history:review`, but never `events:read` (decision 045), which
+  only a grant gives. A key enrolled with `project_access: "all"` is the same.
 - A `granted` key's holder can use every scope granted for a project the whole
   time the key is valid; grants are not time-limited and a stolen token works until
   it expires (one hour) or the grant/key is revoked.
@@ -335,3 +356,10 @@ What remains after schema 40, precisely:
 - The sessions share the server's global Paseto key; rotating it ends all sessions.
 - Rate budgets are process-local admission plus a persistent per-key window
   (exact under concurrency through a per-key advisory lock), not a fleet-wide quota.
+- **`events:read` reads file content (decision 045, schema 146).** The file events read
+  returns every event payload, the whole content history of the file, including text
+  deleted later. It is therefore its own scope: existing grants did not gain it, and a
+  key's `all` mode never covers it, as for the agent `content:*` scopes (`key_reaches`).
+  A person grants it per project, explicitly. Only a person's key can hold it. Once
+  granted, the key holder reads every file of the project that the account can read,
+  for as long as the grant lasts.

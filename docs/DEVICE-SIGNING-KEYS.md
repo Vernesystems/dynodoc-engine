@@ -40,8 +40,8 @@ also sign in to one project at a time for short-lived `sync` tokens: see
 
 **Which projects a key may use is your choice, not the key file's.** A key enrolled
 now is in `granted` mode: it can open a session only for projects you add to it
-(each with the scopes you tick: `project:read`, `history:read`, `history:write`,
-`history:review`) and nothing else. Add or remove projects, narrow scopes or revoke
+(each with the scopes you tick: `project:read`, `events:read`, `history:read`,
+`history:write`, `history:review`) and nothing else. Add or remove projects, narrow scopes or revoke
 a project from the same Signing keys screen; the change applies to the key's next
 request. Switching a key to `all` projects (the mode keys had before schema 40, and
 the mode they keep until you change it) asks you to confirm, because a copy of that
