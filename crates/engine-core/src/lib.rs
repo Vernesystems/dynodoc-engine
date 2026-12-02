@@ -41,6 +41,7 @@ pub mod merge_policy;
 #[cfg(feature = "local")]
 pub mod ooxml;
 pub mod ops;
+pub mod project_revision;
 #[cfg(feature = "persistence")]
 pub mod projection;
 pub mod repository;

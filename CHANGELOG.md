@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### Project revision vector (backlog B3) - 2026-12-02
+
+- `GET /projects/{id}/revision` (`project:read`): every live, readable file's event-chain
+  head `(head_seq, chain_hash)`, the checkpoint state root at that head when one exists,
+  and a content-addressed revision id, read in one snapshot so a transaction that writes
+  several files moves the vector whole (docs/PROJECT-REVISION.md).
+- `engine_core::project_revision::id` (pure): the id from heads alone, so a synced client
+  or another engine computes the same id. Vectors in `project-revision-v1.json`, written by
+  the independent generator; `conformance-v1.json` is unchanged.
+- No migration, event, stored row or change to existing responses.
+
 ## engine-v0.2.0 - 2026-12-01
 
 The first release under the [consumer contract](docs/CONSUMER-CONTRACT.md). Everything

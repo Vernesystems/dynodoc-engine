@@ -1,5 +1,5 @@
-//! Project activity, contributors, file last-change, profile calendars and the
-//! administrator project/audit review, through the real router and the restricted
+//! Project activity, contributors, file last-change, the project revision vector, profile
+//! calendars and the administrator project/audit review, through the real router and the restricted
 //! runtime login. Requires a reachable Postgres (DATABASE_URL).
 
 use axum::body::{to_bytes, Body};
@@ -1066,5 +1066,137 @@ async fn project_request_notifications_require_current_watch_and_membership(pool
             .await
             .unwrap();
     assert_eq!(recipients, vec![editor_id]);
+    runtime.close().await;
+}
+
+/// Backlog B3: one call returns every live file's head; a sync client that holds the same
+/// heads (from `/documents/{id}/provenance`) computes the same revision id; a transaction
+/// that writes two files moves the vector whole, never half.
+#[sqlx::test(migrations = "../../migrations")]
+async fn project_revision_vector_moves_whole_and_is_recomputable(pool: PgPool) {
+    use engine_core::project_revision::{id as revision_id, Head};
+    let runtime = common::RuntimeDatabase::new(pool.clone()).await;
+    let router = app(state(runtime.pool.clone(), ""));
+    let (maya, maya_id) = person(&pool, "maya@example.test", "Maya Chen").await;
+    let (sam, _) = person(&pool, "sam@example.test", "Sam Okoye").await;
+    let (stranger, _) = person(&pool, "outsider@example.test", "Out Sider").await;
+    let pid = project(&router, &maya, "Series", &[("sam@example.test", "editor")]).await;
+    let (one, block_one) = document(&router, &maya, "Chapter one").await;
+    let (two, block_two) = document(&router, &maya, "Chapter two").await;
+    let (_, empty) = post(&router, "/documents", &maya, json!({"title":"Bible"})).await;
+    let empty = Uuid::parse_str(empty["id"].as_str().unwrap()).unwrap();
+    for doc in [one, two, empty] {
+        move_into(&router, &maya, doc, &pid).await;
+    }
+    let uri = format!("/projects/{pid}/revision");
+    assert_eq!(get(&router, &uri, &stranger).await.0, StatusCode::FORBIDDEN);
+
+    let (status, before) = get(&router, &uri, &sam).await;
+    assert_eq!(status, StatusCode::OK, "{before}");
+    assert_eq!(before["project_id"], pid);
+    assert_eq!(before["sealed"], json!([]));
+    let docs = before["documents"].as_array().unwrap();
+    let mut ids: Vec<Uuid> = vec![one, two, empty];
+    ids.sort();
+    let listed: Vec<Uuid> = docs
+        .iter()
+        .map(|d| Uuid::parse_str(d["document_id"].as_str().unwrap()).unwrap())
+        .collect();
+    assert_eq!(listed, ids, "sorted by document id");
+    let empty_row = docs
+        .iter()
+        .find(|d| d["document_id"] == empty.to_string())
+        .unwrap();
+    assert_eq!(empty_row["head_seq"], 0);
+    assert_eq!(empty_row["chain_hash"], "0".repeat(64));
+    assert!(docs.iter().all(|d| d["state_root"].is_null()), "{before}");
+
+    // What a sync client holds: each file's checkpoint head.
+    let mut heads = Vec::new();
+    for doc in [one, two, empty] {
+        let (status, c) = get(&router, &format!("/documents/{doc}/provenance"), &sam).await;
+        assert_eq!(status, StatusCode::OK, "{c}");
+        heads.push(Head {
+            document: doc,
+            seq: c["through_seq"].as_u64().unwrap(),
+            chain_hash: hex::decode(c["chain_hash"].as_str().unwrap_or(&"0".repeat(64)))
+                .unwrap()
+                .try_into()
+                .unwrap(),
+        });
+    }
+    let pid_uuid = Uuid::parse_str(&pid).unwrap();
+    assert_eq!(
+        engine_core::hashing::hex(&revision_id(pid_uuid, &heads).unwrap()),
+        before["revision"].as_str().unwrap()
+    );
+
+    // A cross-file batch: two files in one transaction. Until it commits the vector
+    // is unchanged; afterwards both heads have moved.
+    let mut tx = pool.begin().await.unwrap();
+    for (doc, block) in [(one, &block_one), (two, &block_two)] {
+        engine_core::log::append_in_tx(
+            &mut tx,
+            engine_shared::DocumentId(doc),
+            &engine_shared::EventPayload::FieldEdited {
+                node_id: engine_shared::NodeId(block.clone()),
+                field: "label".into(),
+                value: json!("Renamed together"),
+            },
+            engine_shared::IdentityId(maya_id),
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(get(&router, &uri, &sam).await.1, before);
+    tx.commit().await.unwrap();
+    let (_, after) = get(&router, &uri, &sam).await;
+    assert_ne!(after["revision"], before["revision"]);
+    for doc in [one, two] {
+        let row = |v: &Value| {
+            v["documents"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|d| d["document_id"] == doc.to_string())
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(row(&after)["head_seq"], 3);
+        assert_ne!(row(&after)["chain_hash"], row(&before)["chain_hash"]);
+    }
+
+    // A checkpoint at the head reports its state root; the id does not change.
+    let taken = engine_core::shared_checkpoint::postgres::take(
+        &pool,
+        engine_shared::DocumentId(one),
+        3,
+        engine_core::shared_checkpoint::Limits::default(),
+    )
+    .await
+    .unwrap();
+    let (_, checked) = get(&router, &uri, &sam).await;
+    assert_eq!(checked["revision"], after["revision"]);
+    let row = checked["documents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["document_id"] == one.to_string())
+        .unwrap();
+    assert_eq!(row["state_root"], taken.root.as_str());
+    assert_eq!(row["state_codec"], 1);
+
+    // A file moved to the trash leaves the vector.
+    let (status, body) = post(
+        &router,
+        &format!("/documents/{two}/trash"),
+        &maya,
+        json!({"deleted":true}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, trashed) = get(&router, &uri, &sam).await;
+    assert_eq!(trashed["documents"].as_array().unwrap().len(), 2);
+    assert_ne!(trashed["revision"], checked["revision"]);
     runtime.close().await;
 }

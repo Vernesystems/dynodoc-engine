@@ -25,6 +25,7 @@ pub fn router() -> Router<AppState> {
         .route("/projects/{id}/files", get(files))
         .route("/projects/{id}/change-requests", get(requests))
         .route("/projects/{id}/drafts", get(drafts))
+        .route("/projects/{id}/revision", get(revision))
         .route("/projects/{id}/settings", post(settings))
         .route("/projects/{id}/watch", post(watch))
 }
@@ -196,6 +197,79 @@ async fn drafts(
 ) -> Result<Json<Value>, ApiError> {
     page(&s, id, a.identity_id, p.offset, "drafts").await
 }
+/// A live file's id, whether it is sealed, its head seq, its chain hash (absent before the first
+/// event), and the state root and codec of a checkpoint at exactly that head.
+pub(crate) type HeadRow = (
+    Uuid,
+    bool,
+    i64,
+    Option<Vec<u8>>,
+    Option<String>,
+    Option<i16>,
+);
+
+/// Every live file of project `id` that `person` can read, with its head, sorted by id, at most
+/// `MAX_FILES` (else 409). One statement, so one snapshot: a transaction that wrote to several
+/// files is in it whole or not at all (backlog B3, docs/PROJECT-REVISION.md).
+pub(crate) async fn heads(
+    db: &mut PgConnection,
+    id: Uuid,
+    person: Uuid,
+) -> Result<Vec<HeadRow>, ApiError> {
+    let max = engine_core::repository::MAX_FILES;
+    let rows: Vec<HeadRow> = sqlx::query_as(&format!("{TREE} select d.id,d.encryption='sealed',coalesce(h.seq,0),h.chain_hash,c.state_root,c.codec_version from document d join tree t on t.id=d.space_id left join lateral (select seq,chain_hash from event where document_id=d.id order by seq desc limit 1) h on true left join shared_checkpoint c on c.document_id=d.id and c.through_seq=h.seq and c.event_chain_hash=h.chain_hash where d.deleted_at is null and document_member_role(d.id,$2) is not null order by d.id limit {}", max + 1))
+        .bind(id)
+        .bind(person)
+        .fetch_all(db)
+        .await?;
+    if rows.len() > max {
+        return Err(ApiError::Conflict {
+            reason: format!("A revision vector holds at most {max} live files"),
+        });
+    }
+    Ok(rows)
+}
+
+/// A stored chain hash, or the zero hash before a file's first event.
+pub(crate) fn chain_hash(stored: Option<Vec<u8>>) -> Result<[u8; 32], ApiError> {
+    stored.map_or(Ok(engine_core::hashing::ZERO_HASH), |bytes| {
+        bytes
+            .try_into()
+            .map_err(|_| ApiError::Internal("stored chain hash is not 32 bytes".into()))
+    })
+}
+
+#[utoipa::path(get, path="/projects/{id}/revision", params(("id"=Uuid,Path)), security(("paseto"=[]),("device_session"=["project:read"])), responses((status=200,description="Each accessible live file's event-chain head, the checkpoint state root at that head when one exists, and the content-addressed revision id",body=Value),(status=409,description="More live files than one vector holds")))]
+async fn revision(
+    State(s): State<AppState>,
+    Path(id): Path<Uuid>,
+    a: ProjectAuth<ProjectRead>,
+) -> Result<Json<Value>, ApiError> {
+    let mut db = s.pool.acquire().await?;
+    require(&mut db, id, a.identity_id).await?;
+    let (mut heads_of, mut documents, mut sealed) = (Vec::new(), Vec::new(), Vec::new());
+    for (document, is_sealed, seq, chain, state_root, codec) in
+        heads(&mut db, id, a.identity_id).await?
+    {
+        // Sealed files keep their content in sealed project commits, not in the event log.
+        if is_sealed {
+            sealed.push(document);
+            continue;
+        }
+        let head = engine_core::project_revision::Head {
+            document,
+            seq: u64::try_from(seq).map_err(|_| ApiError::Internal("negative seq".into()))?,
+            chain_hash: chain_hash(chain)?,
+        };
+        documents.push(json!({"document_id":document,"head_seq":head.seq,"chain_hash":engine_core::hashing::hex(&head.chain_hash),"state_root":state_root,"state_codec":codec}));
+        heads_of.push(head);
+    }
+    let revision = engine_core::project_revision::id(id, &heads_of)
+        .map_err(|e| ApiError::Internal(e.to_string()))?;
+    Ok(Json(
+        json!({"project_id":id,"revision":engine_core::hashing::hex(&revision),"documents":documents,"sealed":sealed}),
+    ))
+}
 #[derive(Deserialize)]
 struct Settings {
     name: String,
@@ -260,5 +334,7 @@ async fn watch(
     Ok(Json(json!({"level":p.level})))
 }
 #[derive(utoipa::OpenApi)]
-#[openapi(paths(list, create, detail, files, requests, drafts, settings, watch))]
+#[openapi(paths(
+    list, create, detail, files, requests, drafts, revision, settings, watch
+))]
 pub struct ProjectsApi;
