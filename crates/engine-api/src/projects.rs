@@ -198,8 +198,15 @@ async fn drafts(
     page(&s, id, a.identity_id, p.offset, "drafts").await
 }
 /// A live file's id, whether it is sealed, its head seq, its chain hash (absent before the first
-/// event) and the checkpoint state root at exactly that seq.
-pub(crate) type HeadRow = (Uuid, bool, i64, Option<Vec<u8>>, Option<String>);
+/// event), and the state root and codec of a checkpoint at exactly that head.
+pub(crate) type HeadRow = (
+    Uuid,
+    bool,
+    i64,
+    Option<Vec<u8>>,
+    Option<String>,
+    Option<i16>,
+);
 
 /// Every live file of project `id` that `person` can read, with its head, sorted by id, at most
 /// `MAX_FILES` (else 409). One statement, so one snapshot: a transaction that wrote to several
@@ -210,7 +217,7 @@ pub(crate) async fn heads(
     person: Uuid,
 ) -> Result<Vec<HeadRow>, ApiError> {
     let max = engine_core::repository::MAX_FILES;
-    let rows: Vec<HeadRow> = sqlx::query_as(&format!("{TREE} select d.id,d.encryption='sealed',coalesce(h.seq,0),h.chain_hash,c.state_root from document d join tree t on t.id=d.space_id left join lateral (select seq,chain_hash from event where document_id=d.id order by seq desc limit 1) h on true left join shared_checkpoint c on c.document_id=d.id and c.through_seq=h.seq where d.deleted_at is null and document_member_role(d.id,$2) is not null order by d.id limit {}", max + 1))
+    let rows: Vec<HeadRow> = sqlx::query_as(&format!("{TREE} select d.id,d.encryption='sealed',coalesce(h.seq,0),h.chain_hash,c.state_root,c.codec_version from document d join tree t on t.id=d.space_id left join lateral (select seq,chain_hash from event where document_id=d.id order by seq desc limit 1) h on true left join shared_checkpoint c on c.document_id=d.id and c.through_seq=h.seq and c.event_chain_hash=h.chain_hash where d.deleted_at is null and document_member_role(d.id,$2) is not null order by d.id limit {}", max + 1))
         .bind(id)
         .bind(person)
         .fetch_all(db)
@@ -241,7 +248,9 @@ async fn revision(
     let mut db = s.pool.acquire().await?;
     require(&mut db, id, a.identity_id).await?;
     let (mut heads_of, mut documents, mut sealed) = (Vec::new(), Vec::new(), Vec::new());
-    for (document, is_sealed, seq, chain, state_root) in heads(&mut db, id, a.identity_id).await? {
+    for (document, is_sealed, seq, chain, state_root, codec) in
+        heads(&mut db, id, a.identity_id).await?
+    {
         // Sealed files keep their content in sealed project commits, not in the event log.
         if is_sealed {
             sealed.push(document);
@@ -252,7 +261,7 @@ async fn revision(
             seq: u64::try_from(seq).map_err(|_| ApiError::Internal("negative seq".into()))?,
             chain_hash: chain_hash(chain)?,
         };
-        documents.push(json!({"document_id":document,"head_seq":head.seq,"chain_hash":engine_core::hashing::hex(&head.chain_hash),"state_root":state_root}));
+        documents.push(json!({"document_id":document,"head_seq":head.seq,"chain_hash":engine_core::hashing::hex(&head.chain_hash),"state_root":state_root,"state_codec":codec}));
         heads_of.push(head);
     }
     let revision = engine_core::project_revision::id(id, &heads_of)

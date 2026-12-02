@@ -1073,7 +1073,7 @@ async fn project_request_notifications_require_current_watch_and_membership(pool
 /// heads (from `/documents/{id}/provenance`) computes the same revision id; a transaction
 /// that writes two files moves the vector whole, never half.
 #[sqlx::test(migrations = "../../migrations")]
-async fn project_revision_vector_is_one_snapshot_and_recomputable(pool: PgPool) {
+async fn project_revision_vector_moves_whole_and_is_recomputable(pool: PgPool) {
     use engine_core::project_revision::{id as revision_id, Head};
     let runtime = common::RuntimeDatabase::new(pool.clone()).await;
     let router = app(state(runtime.pool.clone(), ""));
@@ -1184,6 +1184,7 @@ async fn project_revision_vector_is_one_snapshot_and_recomputable(pool: PgPool) 
         .find(|d| d["document_id"] == one.to_string())
         .unwrap();
     assert_eq!(row["state_root"], taken.root.as_str());
+    assert_eq!(row["state_codec"], 1);
 
     // A file moved to the trash leaves the vector.
     let (status, body) = post(
@@ -1196,5 +1197,6 @@ async fn project_revision_vector_is_one_snapshot_and_recomputable(pool: PgPool) 
     assert_eq!(status, StatusCode::OK, "{body}");
     let (_, trashed) = get(&router, &uri, &sam).await;
     assert_eq!(trashed["documents"].as_array().unwrap().len(), 2);
+    assert_ne!(trashed["revision"], checked["revision"]);
     runtime.close().await;
 }

@@ -17,7 +17,7 @@ unknown projects receive 403.
   "project_id": "…",
   "revision": "<64 hex>",
   "documents": [
-    {"document_id": "…", "head_seq": 12, "chain_hash": "<64 hex>", "state_root": null}
+    {"document_id": "…", "head_seq": 12, "chain_hash": "<64 hex>", "state_root": null, "state_codec": null}
   ],
   "sealed": []
 }
@@ -25,8 +25,11 @@ unknown projects receive 403.
 
 - `documents` holds every live (not trashed) file of the project that the caller can read,
   sorted by document id. A file without events has `head_seq` 0 and the zero hash.
-- `state_root` is the shared checkpoint's state root when a checkpoint exists at exactly
-  `head_seq` (docs/SHARED-CHECKPOINTS.md), else null. It is not part of the id.
+- `state_root` and `state_codec` are the shared checkpoint's state root and codec version
+  when a checkpoint exists at exactly `head_seq` (docs/SHARED-CHECKPOINTS.md), else null.
+  Roots of different codecs differ for the same state. Neither is part of the id.
+- The vector is the caller's view: files the caller cannot read are left out. Today every
+  project member can read every file of the project, so all members see the same id.
 - `sealed` lists the ids of end-to-end encrypted files. Their content is in sealed project
   commits, not in the event log, so the vector does not cover them; their project commit
   address does.
@@ -34,10 +37,12 @@ unknown projects receive 403.
 
 ## Atomicity
 
-The vector is one SQL statement, so one database snapshot. A transaction that appends to
-several files (for example a change spanning chapters) is in the vector whole or not at
-all. A test holds such a transaction open, reads the vector unchanged, commits, and reads
-both heads moved.
+The vector is one SQL statement, so one database snapshot; the role functions it calls are
+`STABLE` and read the same snapshot. A transaction that appends to several files (for
+example a change spanning chapters) is therefore in the vector whole or not at all. The
+test checks the visible behaviour: with such a transaction open the vector is unchanged,
+and after it commits both heads have moved. (It cannot provoke a torn read itself; the
+guarantee comes from the single statement.)
 
 ## The id
 
@@ -71,7 +76,9 @@ pure function.
 
 ## Limits
 
-- Membership is part of the vector: moving a file into or out of the project, trashing or
-  restoring it changes the id, as it should.
+- Membership is part of the vector: moving an unsealed file into or out of the project,
+  trashing or restoring it changes the id, as it should.
+- Sealed files are not covered: adding, removing or editing one does not change the id.
+  Their revision is the sealed project commit's address.
 - The vector is the current one. A past vector is not stored; a consumer that needs it
   keeps the vector it read (the response is small: 56 bytes of input per file).

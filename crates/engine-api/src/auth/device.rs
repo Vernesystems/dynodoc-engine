@@ -28,7 +28,7 @@ use crate::{error::ApiError, AppState};
 pub trait Need: Send + Sync + 'static {
     const SCOPE: &'static str;
 }
-/// `GET /projects/:id/files` and `/activity`.
+/// `GET /projects/:id/files`, `/activity` and `/revision`.
 pub struct ProjectRead;
 /// Published commits, objects, refs, reviews, receipts, authority and storage reads.
 pub struct HistoryRead;

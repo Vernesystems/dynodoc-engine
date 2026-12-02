@@ -89,7 +89,7 @@ separating control and the tests prove the old verifier rejects the new token.
 
 | Scope | Routes (all under `/projects/{id}`, only for the token's own project) |
 |---|---|
-| `project:read` | `GET /files`, `GET /activity` |
+| `project:read` | `GET /files`, `GET /activity`, `GET /revision` |
 | `history:read` | `GET /history/commits/{address}`, `.../objects/{document}`, `.../objects/{document}/{object}`, `GET /history/refs`, `GET /history/reviews`, `GET /history/receipts`, `GET /history/authority`, `GET /history/storage` |
 | `history:write` | everything under `/staging/*`, `POST /history/commits`, `POST /history/commits/{address}/acknowledge`, `POST /history/refs` |
 | `history:review` | `POST /history/reviews` (an approval or a request for changes) |
