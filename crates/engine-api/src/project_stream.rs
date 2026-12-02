@@ -360,8 +360,8 @@ impl Feed {
             // A file whose channel is full is tried again on the next check; meanwhile the
             // checks catch it up from storage.
             self.subscribe(document);
-            if !self.cursor.contains_key(&document) {
-                self.cursor.insert(document, 0);
+            if let std::collections::btree_map::Entry::Vacant(entry) = self.cursor.entry(document) {
+                entry.insert(0);
                 self.owed = true;
             }
             if head > self.cursor[&document] {
