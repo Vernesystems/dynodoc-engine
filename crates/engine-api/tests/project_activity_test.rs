@@ -1223,6 +1223,8 @@ async fn until_cursor(
                 Some("cursor") => return (events, field("id: ").unwrap()),
                 Some("removed") | None => {}
                 Some(_) => {
+                    // Only cursor frames carry an SSE id, so `Last-Event-ID` is always a cursor.
+                    assert!(field("id:").is_none(), "{frame}");
                     let data: Value = serde_json::from_str(&field("data: ").unwrap()).unwrap();
                     events.push((
                         Uuid::parse_str(data["document_id"].as_str().unwrap()).unwrap(),
@@ -1237,6 +1239,23 @@ async fn until_cursor(
             .expect("the stream is open")
             .unwrap();
         buffer.push_str(&String::from_utf8_lossy(&chunk));
+    }
+}
+
+/// Frames up to the first cursor frame that follows at least `n` events.
+async fn until_events(
+    body: &mut axum::body::BodyDataStream,
+    buffer: &mut String,
+    n: usize,
+    wait: std::time::Duration,
+) -> (Vec<(Uuid, i64)>, String) {
+    let mut all = Vec::new();
+    loop {
+        let (events, cursor) = until_cursor(body, buffer, wait).await;
+        all.extend(events);
+        if all.len() >= n {
+            return (all, cursor);
+        }
     }
 }
 
@@ -1282,8 +1301,9 @@ async fn project_stream_resumes_without_loss_over_250_files(pool: PgPool) {
         body: format!("note {n}"),
     };
     let mut tx = pool.begin().await.unwrap();
-    for doc in &docs {
-        for n in 1..=4 {
+    for (i, doc) in docs.iter().enumerate() {
+        // One file has more events than a storage page (100).
+        for n in 1..=if i == 3 { 150 } else { 4 } {
             engine_core::log::append_in_tx(
                 &mut tx,
                 DocumentId(*doc),
@@ -1308,28 +1328,44 @@ async fn project_stream_resumes_without_loss_over_250_files(pool: PgPool) {
     );
     let wait = std::time::Duration::from_secs(30);
 
-    // The empty cursor ("AQ"): every file from its first event, each in order.
+    // The empty cursor ("AQ"): every file from its first event, each in order. The catch-up
+    // sends a cursor every ten pages; dropping the connection after the first one and
+    // resuming from it gives the rest, with nothing missing and nothing repeated.
     let started = std::time::Instant::now();
     let (status, mut body) = open_stream(&router, &pid, &maya, Some("AQ")).await;
     assert_eq!(status, StatusCode::OK);
     let mut buffer = String::new();
-    let (events, first) = until_cursor(&mut body, &mut buffer, wait).await;
+    let (mut events, partial) = until_cursor(&mut body, &mut buffer, wait).await;
+    assert!(
+        !events.is_empty() && events.len() < 1146,
+        "{}",
+        events.len()
+    );
+    drop(body);
+    let (_, mut body) = open_stream(&router, &pid, &maya, Some(&partial)).await;
+    let mut buffer = String::new();
+    let (rest, first) = until_events(&mut body, &mut buffer, 1146 - events.len(), wait).await;
+    events.extend(rest);
     eprintln!(
         "project stream replay: {} events of 250 files in {} ms (not asserted)",
         events.len(),
         started.elapsed().as_millis()
     );
-    assert_eq!(events.len(), 1000);
+    assert_eq!(events.len(), 1146);
     let mut per_file: std::collections::HashMap<Uuid, Vec<i64>> = Default::default();
     for (doc, seq) in &events {
         per_file.entry(*doc).or_default().push(*seq);
     }
     assert_eq!(per_file.len(), 250);
-    assert!(per_file.values().all(|s| s == &[1, 2, 3, 4]));
+    assert_eq!(per_file[&docs[3]], (1..=150).collect::<Vec<i64>>());
+    assert!(docs
+        .iter()
+        .filter(|d| **d != docs[3])
+        .all(|d| per_file[d] == [1, 2, 3, 4]));
     drop(body);
 
     // Disconnected: 50 files gain an event. The resume sends exactly those.
-    for doc in &docs[..50] {
+    for doc in &docs[4..54] {
         engine_core::log::append(&pool, DocumentId(*doc), &note(5), IdentityId(maya_id))
             .await
             .unwrap();
@@ -1337,13 +1373,13 @@ async fn project_stream_resumes_without_loss_over_250_files(pool: PgPool) {
     let started = std::time::Instant::now();
     let (_, mut body) = open_stream(&router, &pid, &maya, Some(&first)).await;
     let mut buffer = String::new();
-    let (events, second) = until_cursor(&mut body, &mut buffer, wait).await;
+    let (events, second) = until_events(&mut body, &mut buffer, 50, wait).await;
     eprintln!(
         "project stream resume: {} events in {} ms (not asserted)",
         events.len(),
         started.elapsed().as_millis()
     );
-    let mut resumed: Vec<(Uuid, i64)> = docs[..50].iter().map(|d| (*d, 5)).collect();
+    let mut resumed: Vec<(Uuid, i64)> = docs[4..54].iter().map(|d| (*d, 5)).collect();
     resumed.sort();
     let mut got = events.clone();
     got.sort();
@@ -1388,7 +1424,23 @@ async fn project_stream_resumes_without_loss_over_250_files(pool: PgPool) {
     let (events, now) = until_cursor(&mut body, &mut buffer, wait).await;
     assert!(events.is_empty());
     assert_eq!(now, live);
+
+    // At most four project streams per person.
+    let mut open = vec![body];
+    for _ in 0..3 {
+        let (status, body) = open_stream(&router, &pid, &maya, None).await;
+        assert_eq!(status, StatusCode::OK);
+        open.push(body);
+    }
+    assert_eq!(
+        open_stream(&router, &pid, &maya, None).await.0,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    open.pop();
+    let (status, body) = open_stream(&router, &pid, &maya, None).await;
+    assert_eq!(status, StatusCode::OK);
     drop(body);
+    drop(open);
 
     // A position past a file's head (seq 6 on a file at seq 4) is refused.
     let mut ahead = vec![1u8];

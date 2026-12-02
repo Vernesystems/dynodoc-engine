@@ -14,9 +14,9 @@
 //! a file that joined is sent from its first event, a file that left gets a `removed` frame,
 //! and any file whose head is past the cursor is read from storage.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::convert::Infallible;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use axum::extract::{Path, Query, State};
@@ -27,7 +27,7 @@ use axum::routing::get;
 use axum::Router;
 use base64::Engine as _;
 use engine_shared::{DocumentId, Event};
-use futures::stream::{self, BoxStream, SelectAll, StreamExt};
+use futures::stream::{self, AbortHandle, BoxStream, SelectAll, StreamExt};
 use serde::Deserialize;
 use serde_json::json;
 use sqlx::PgPool;
@@ -36,11 +36,50 @@ use uuid::Uuid;
 
 use crate::auth::AuthContext;
 use crate::error::ApiError;
-use crate::stream::{to_sse_event, RECHECK_SECS};
+use crate::stream::RECHECK_SECS;
 use crate::AppState;
 
 const PAGE: i64 = 100;
 const VERSION: u8 = 1;
+/// During a long catch-up a cursor frame follows every this many pages, so a dropped
+/// connection resumes from there rather than from the start.
+const CURSOR_EVERY_PAGES: u32 = 10;
+/// Open project streams per person on one replica. Each holds a slot of every file's
+/// subscriber limit (100), so one person must not be able to fill them.
+pub const MAX_STREAMS_PER_PERSON: usize = 4;
+
+fn open_streams() -> std::sync::MutexGuard<'static, HashMap<Uuid, usize>> {
+    static OPEN: OnceLock<Mutex<HashMap<Uuid, usize>>> = OnceLock::new();
+    OPEN.get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// One of a person's open project streams, released when the stream is dropped.
+struct Slot(Uuid);
+
+impl Slot {
+    fn take(person: Uuid) -> Option<Self> {
+        let mut open = open_streams();
+        let count = open.entry(person).or_insert(0);
+        (*count < MAX_STREAMS_PER_PERSON).then(|| {
+            *count += 1;
+            Self(person)
+        })
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let mut open = open_streams();
+        if let Some(count) = open.get_mut(&self.0) {
+            *count -= 1;
+            if *count == 0 {
+                open.remove(&self.0);
+            }
+        }
+    }
+}
 
 pub fn router() -> Router<AppState> {
     Router::new().route("/projects/{id}/stream", get(project_stream))
@@ -117,14 +156,24 @@ struct StreamParams {
 
 type Live = BoxStream<'static, (Uuid, Result<Arc<Event>, RecvError>)>;
 
-fn live(document: Uuid, receiver: Receiver<Arc<Event>>) -> Live {
-    stream::unfold(receiver, move |mut receiver| async move {
-        match receiver.recv().await {
-            Err(RecvError::Closed) => None,
-            item => Some(((document, item), receiver)),
-        }
-    })
-    .boxed()
+/// A file's channel as a stream, and the handle that drops it (freeing its subscriber slot).
+fn live(document: Uuid, receiver: Receiver<Arc<Event>>) -> (Live, AbortHandle) {
+    let (items, handle) =
+        stream::abortable(stream::unfold(receiver, move |mut receiver| async move {
+            match receiver.recv().await {
+                Err(RecvError::Closed) => None,
+                item => Some(((document, item), receiver)),
+            }
+        }));
+    (items.boxed(), handle)
+}
+
+/// An event frame: as on the file stream, but without an SSE `id` (only cursors have one).
+fn event_frame(event: &Event) -> Option<SseEvent> {
+    SseEvent::default()
+        .event(event.event_type.clone())
+        .json_data(event)
+        .ok()
 }
 
 /// Live, readable, unsealed files of the project with their head seqs.
@@ -152,9 +201,14 @@ struct Feed {
     backlog: VecDeque<(Uuid, i64)>,
     ready: VecDeque<SseEvent>,
     receivers: SelectAll<Live>,
+    /// One subscription per file in `cursor` (when one could be taken).
+    handles: HashMap<Uuid, AbortHandle>,
     tick: tokio::time::Interval,
     /// A cursor frame is owed: events were sent, or the file set changed, since the last.
     owed: bool,
+    /// Storage pages read since the last cursor frame.
+    pages: u32,
+    _slot: Slot,
 }
 
 impl Feed {
@@ -163,6 +217,16 @@ impl Feed {
         loop {
             if let Some(frame) = self.ready.pop_front() {
                 return Some(frame);
+            }
+            if self.owed && (self.backlog.is_empty() || self.pages >= CURSOR_EVERY_PAGES) {
+                self.owed = false;
+                self.pages = 0;
+                let token = encode(&self.cursor);
+                return SseEvent::default()
+                    .event("cursor")
+                    .id(token.clone())
+                    .json_data(json!({ "cursor": token }))
+                    .ok();
             }
             if let Some(&(document, to)) = self.backlog.front() {
                 let Some(&seq) = self.cursor.get(&document) else {
@@ -182,24 +246,16 @@ impl Feed {
                 )
                 .await
                 .ok()?;
-                if page.len() < PAGE as usize {
+                self.pages += 1;
+                let full = page.len() == PAGE as usize;
+                for event in page {
+                    self.send(event)?;
+                }
+                // A short page ends the range; a full one that moved nothing cannot recur.
+                if !full || self.cursor.get(&document) == Some(&seq) {
                     self.backlog.pop_front();
                 }
-                for event in page {
-                    self.send(event);
-                }
                 continue;
-            }
-            if self.owed {
-                self.owed = false;
-                let token = encode(&self.cursor);
-                return Some(
-                    SseEvent::default()
-                        .event("cursor")
-                        .id(token.clone())
-                        .json_data(json!({ "cursor": token }))
-                        .ok()?,
-                );
             }
             let wake = tokio::select! {
                 Some((document, item)) = self.receivers.next(), if !self.receivers.is_empty() => {
@@ -218,7 +274,7 @@ impl Feed {
             };
             match item {
                 Ok(event) if event.seq <= seq => {}
-                Ok(event) if event.seq == seq + 1 => self.send((*event).clone()),
+                Ok(event) if event.seq == seq + 1 => self.send((*event).clone())?,
                 // A gap, or a channel that dropped events: read them from storage.
                 Ok(event) => self.backlog.push_back((document, event.seq)),
                 Err(_) => self.backlog.push_back((document, i64::MAX)),
@@ -226,17 +282,32 @@ impl Feed {
         }
     }
 
-    fn send(&mut self, event: Event) {
+    /// Queue `event` if it is the next one of its file. `None` (unserializable) ends the stream.
+    fn send(&mut self, event: Event) -> Option<()> {
         let Some(seq) = self.cursor.get_mut(&event.document_id.0) else {
-            return;
+            return Some(());
         };
         if event.seq != *seq + 1 {
-            return;
+            return Some(());
         }
         *seq = event.seq;
         self.owed = true;
-        self.ready
-            .push_back(to_sse_event(event).unwrap_or_else(|never| match never {}));
+        self.ready.push_back(event_frame(&event)?);
+        Some(())
+    }
+
+    /// Subscribe to `document` unless already subscribed; `false` when its channel is full.
+    fn subscribe(&mut self, document: Uuid) -> bool {
+        if self.handles.contains_key(&document) {
+            return true;
+        }
+        let Some(receiver) = self.state.subscriptions.subscribe(DocumentId(document)) else {
+            return false;
+        };
+        let (items, handle) = live(document, receiver);
+        self.receivers.push(items);
+        self.handles.insert(document, handle);
+        true
     }
 
     /// Check the login and role again and re-read the file set. `false` ends the stream.
@@ -274,6 +345,9 @@ impl Feed {
             .collect();
         for document in gone {
             self.cursor.remove(&document);
+            if let Some(handle) = self.handles.remove(&document) {
+                handle.abort();
+            }
             self.owed = true;
             if let Ok(frame) = SseEvent::default()
                 .event("removed")
@@ -283,13 +357,10 @@ impl Feed {
             }
         }
         for (&document, &head) in &heads {
+            // A file whose channel is full is tried again on the next check; meanwhile the
+            // checks catch it up from storage.
+            self.subscribe(document);
             if !self.cursor.contains_key(&document) {
-                // A file that cannot be subscribed now is tried again on the next check.
-                let Some(receiver) = self.state.subscriptions.subscribe(DocumentId(document))
-                else {
-                    continue;
-                };
-                self.receivers.push(live(document, receiver));
                 self.cursor.insert(document, 0);
                 self.owed = true;
             }
@@ -324,21 +395,42 @@ async fn project_stream(
     let since = token
         .map(|t| decode(&t).ok_or_else(|| bad("Invalid project stream cursor")))
         .transpose()?;
+    let slot = Slot::take(auth.identity_id).ok_or(ApiError::RateLimited { retry_after: 5 })?;
+    let period = Duration::from_secs(RECHECK_SECS);
+    let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let pool = state.pool.clone();
+    let person = auth.identity_id;
+    let mut feed = Feed {
+        state,
+        auth,
+        project,
+        cursor: BTreeMap::new(),
+        backlog: VecDeque::new(),
+        ready: VecDeque::new(),
+        receivers: SelectAll::new(),
+        handles: HashMap::new(),
+        tick,
+        owed: true,
+        pages: 0,
+        _slot: slot,
+    };
 
-    // Subscribe before pinning the heads, so no append falls between backfill and live.
-    let mut receivers = SelectAll::new();
-    for document in files(&state.pool, project, auth.identity_id)
-        .await?
-        .into_keys()
-    {
-        let receiver = state
-            .subscriptions
-            .subscribe(DocumentId(document))
-            .ok_or(ApiError::RateLimited { retry_after: 5 })?;
-        receivers.push(live(document, receiver));
+    // Subscribe before pinning the heads, so no append falls between backfill and live. A file
+    // that joined between the two reads is subscribed after; the checks cover that moment.
+    for document in files(&pool, project, person).await?.into_keys() {
+        if !feed.subscribe(document) {
+            return Err(ApiError::RateLimited { retry_after: 5 });
+        }
     }
-    let heads = files(&state.pool, project, auth.identity_id).await?;
-    let (mut cursor, mut backlog, mut ready) = (BTreeMap::new(), VecDeque::new(), VecDeque::new());
+    let heads = files(&pool, project, person).await?;
+    feed.handles.retain(|document, handle| {
+        let kept = heads.contains_key(document);
+        if !kept {
+            handle.abort();
+        }
+        kept
+    });
     for (&document, &head) in &heads {
         let start = since
             .as_ref()
@@ -346,16 +438,18 @@ async fn project_stream(
         if start > head {
             return Err(bad("Resume position is outside document history"));
         }
-        // A file that joined between the two reads (rare) is caught up by the backlog and checks.
-        state.subscriptions.note(DocumentId(document), head);
-        cursor.insert(document, start);
+        feed.state.subscriptions.note(DocumentId(document), head);
+        feed.cursor.insert(document, start);
         if start < head {
-            backlog.push_back((document, head));
+            feed.backlog.push_back((document, head));
+        }
+        if !feed.subscribe(document) {
+            return Err(ApiError::RateLimited { retry_after: 5 });
         }
     }
     for document in since.iter().flat_map(|s| s.keys()) {
         if !heads.contains_key(document) {
-            ready.push_back(
+            feed.ready.push_back(
                 SseEvent::default()
                     .event("removed")
                     .json_data(json!({ "document_id": document }))
@@ -363,19 +457,8 @@ async fn project_stream(
             );
         }
     }
-    ready.push_front(SseEvent::default().comment("connected"));
-    let period = Duration::from_secs(RECHECK_SECS);
-    let feed = Feed {
-        state,
-        auth,
-        project,
-        cursor,
-        backlog,
-        ready,
-        receivers,
-        tick: tokio::time::interval_at(tokio::time::Instant::now() + period, period),
-        owed: true,
-    };
+    feed.ready
+        .push_front(SseEvent::default().comment("connected"));
     let frames = stream::unfold(feed, |mut feed| async move {
         feed.next()
             .await

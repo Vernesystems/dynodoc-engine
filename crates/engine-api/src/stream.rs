@@ -373,7 +373,7 @@ async fn document_stream(
 
 /// Render one event as an SSE frame: `id:` is the seq (the `Last-Event-ID` a client
 /// replays as `since_seq`), `event:` is the type, data is the JSON-serialized event.
-pub(crate) fn to_sse_event(event: Event) -> Result<SseEvent, Infallible> {
+fn to_sse_event(event: Event) -> Result<SseEvent, Infallible> {
     let id = event.seq.to_string();
     let event_type = event.event_type.clone();
     let frame = SseEvent::default()

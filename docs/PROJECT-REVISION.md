@@ -108,9 +108,9 @@ Frames, in order:
   readable, unsealed file of the project.
 - Event frames, as on the file stream: `event:` the event type, `data:` the event JSON with
   `document_id` and `seq`. They carry no `id`.
-- `cursor` (`{"cursor": token}`, and the token as the SSE `id`) after the catch-up, and after
-  each burst of live events. Without a resume position, the first frame after `connected` is
-  the cursor of the current heads.
+- `cursor` (`{"cursor": token}`, and the token as the SSE `id`) after every ten storage
+  pages of a long catch-up, at its end, and after each burst of live events. Without a resume
+  position, the first frame after `connected` is the cursor of the current heads.
 
 Resume with `?since=<token>` or the `Last-Event-ID` header (what an `EventSource` sends: the
 last `cursor` frame's id). Every event after that cursor is sent, in seq order per file;
@@ -123,16 +123,21 @@ seconds the login and project role are checked again and the file set is re-read
 that joined is sent from its first event, a file that left gets a `removed` frame, and a file
 whose head is past the cursor (a write on another replica without fan-out) is caught up.
 
-The test `project_stream_resumes_without_loss_over_250_files` replays 250 files (1,000
-events) from `AQ`, resumes after 50 files changed while disconnected (exactly those 50
-events), resumes by `Last-Event-ID`, and receives a live push; it prints the timings.
+The test `project_stream_resumes_without_loss_over_250_files` replays 250 files (1,146
+events, one file longer than a storage page) from `AQ`, dropping the connection after the
+first catch-up cursor and resuming from it; resumes after 50 files changed while
+disconnected (exactly those 50 events); resumes by `Last-Event-ID`; receives a live push;
+and checks the per-person limit. It prints the timings.
 
 Limits:
 
 - A cursor names each file with seq > 0: about 18 bytes per file before base64, so roughly
   6 KB for 250 files. Very large projects should resume with `?since=` from a client that
   allows long URLs, or open the stream without a cursor after reading `GET .../revision`.
-- A stream holds one subscription per file, counted against the per-file limit of 100.
+- A stream holds one subscription per file, counted against the per-file limit of 100. A
+  person may hold at most 4 project streams per server process; the fifth gets 429.
+- Membership is re-read every 60 seconds, so a file that joins, or a lost role, takes
+  effect within that time (a file stream checks on every frame).
 - File metadata (titles, settings) is not in the feed; neither are drafts or change requests
   before they merge.
 - Device sessions are not accepted, as for file streams. The MCP `resources.subscribe`
