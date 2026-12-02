@@ -60,6 +60,7 @@ mod project_history;
 mod project_horizons;
 mod project_issues;
 mod project_staging;
+mod project_stream;
 pub mod projects;
 pub mod provenance;
 pub mod retention;
@@ -258,6 +259,7 @@ pub fn app(state: AppState) -> Router {
         .merge(ops::router())
         .merge(conflicts::router())
         .merge(stream::router())
+        .merge(project_stream::router())
         .merge(audit::router())
         .merge(workspace::router())
         .merge(reviews::router())

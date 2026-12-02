@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Project change feed (backlog B5) - 2026-12-02
+
+- `GET /projects/{id}/stream` (SSE, account logins of project members): every live file's
+  events in one feed, resumable from a cursor token (the per-file seq vector) given as
+  `?since=` or `Last-Event-ID`. Gaps and lagging channels are read from storage; files that
+  join or leave are picked up every 60 seconds (docs/PROJECT-REVISION.md). A 250-file
+  replay, resume and live-push test. No migration, event or change to existing responses.
+- Not built: MCP `resources.subscribe` (needs a decision on agent access to project heads).
+
 ### Project revision vector (backlog B3) - 2026-12-02
 
 - `GET /projects/{id}/revision` (`project:read`): every live, readable file's event-chain

@@ -135,7 +135,10 @@ impl Subscriptions {
 
     /// Check and subscribe under the same lock so concurrent requests cannot
     /// oversubscribe between a receiver-count check and acquiring the receiver.
-    fn subscribe(&self, document_id: DocumentId) -> Option<broadcast::Receiver<Arc<Event>>> {
+    pub(crate) fn subscribe(
+        &self,
+        document_id: DocumentId,
+    ) -> Option<broadcast::Receiver<Arc<Event>>> {
         let mut map = self.lock();
         let channel = map.entry(document_id.0).or_insert_with(Channel::new);
         (channel.sender.receiver_count() < MAX_SUBSCRIBERS_PER_DOCUMENT)
@@ -144,7 +147,7 @@ impl Subscriptions {
 
     /// A new stream pinned `head` from storage. A channel that knew nothing yet starts there;
     /// one that did keeps its position, so its other streams still get what lies between.
-    fn note(&self, document_id: DocumentId, head: i64) {
+    pub(crate) fn note(&self, document_id: DocumentId, head: i64) {
         if let Some(channel) = self.lock().get_mut(&document_id.0) {
             channel.seen.get_or_insert(head);
         }
