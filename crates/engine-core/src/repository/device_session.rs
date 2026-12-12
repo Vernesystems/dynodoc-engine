@@ -16,8 +16,10 @@ use uuid::Uuid;
 const DOMAIN: &[u8] = b"dynodoc.device-session\0v1\0";
 pub const MAX_SESSION_BYTES: usize = 2048;
 /// Sorted. Scopes are independent; none implies another (the agent scopes below have one
-/// further rule).
-pub const SCOPES: [&str; 4] = [
+/// further rule). `events:read` (decision 045) reads a file's full event history, so the
+/// service never lets a key's `all` mode cover it: it always needs an explicit grant.
+pub const SCOPES: [&str; 5] = [
+    "events:read",
     "history:read",
     "history:review",
     "history:write",
@@ -318,6 +320,11 @@ mod tests {
         );
         assert!(normalize_scopes::<&str>(&[]).is_err());
         assert!(normalize_scopes(&["history:read", "admin"]).is_err());
+        assert_eq!(
+            normalize_scopes(&["project:read", "events:read"]).unwrap(),
+            vec!["events:read", "project:read"]
+        );
+        assert!(!is_agent_scope("events:read"));
         let key = signer(7);
         let mut value = challenge(&key);
         value.validate().unwrap();

@@ -26,7 +26,8 @@ on the wire. Asten's `asten-blocks` is the first such consumer.
   `persistence` feature and the server crates (`engine-api`, `engine-admin`, `engine-mcp`)
   are covered only as far as their changelog entries say.
 - **Wire formats,** pinned by the vectors below: canonical JSON, fingerprints, event
-  content and chain hashes, the state Merkle root, rich-text patches and merge results.
+  content and chain hashes, the state Merkle root, project revision ids, rich-text patches
+  and merge results.
   A change to any of them is breaking. It gets a new vector file (`-v2`) beside the old
   one, which is never edited, and a changelog entry.
 
@@ -42,6 +43,7 @@ All files are in `crates/engine-core/tests/fixtures/`. Pin them by tag, for exam
 | `wasm-parity-v1.json` | canonical JSON lexemes, a 22-event log with its chain and replayed state hash, workspace merges and text merges | `crates/engine-wasm/tests/parity.rs` |
 | `merge-policy-v1.json` | merge-policy canonical form and hash | `tests/merge_policy_vectors_test.rs` |
 | `content-v1.json` | chunked byte-content leaf and root hashes | `shared_checkpoint::content` tests |
+| `project-revision-v1.json` | project revision ids over document event-chain heads (`engine_core::project_revision`, docs/PROJECT-REVISION.md). Written by the same independent generator. | `tests/conformance_vectors_test.rs` |
 
 **Actors.** The content hash frames the actor's 16 UUID bytes. The engine does not
 define how string actor ids map to UUIDs. A consumer with string actors chooses that

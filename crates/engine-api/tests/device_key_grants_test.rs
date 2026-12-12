@@ -25,6 +25,7 @@ use tower::ServiceExt;
 use uuid::Uuid;
 mod common;
 const KEY: [u8; 32] = [9; 32];
+/// Every person scope that a key's `all` mode covers (`events:read` never is).
 const ALL_SCOPES: [&str; 4] = [
     "history:read",
     "history:review",
@@ -246,7 +247,16 @@ async fn a_new_key_reaches_nothing_until_granted_and_changes_apply_to_the_next_r
     // The list shows the safe default and the enumerable scope vocabulary.
     let (_, body) = call(&app, "GET", "/devices", Some(&login), Value::Null).await;
     assert_eq!(body["grant_limit"], 50);
-    assert_eq!(body["scopes"], json!(ALL_SCOPES));
+    assert_eq!(
+        body["scopes"],
+        json!([
+            "events:read",
+            "history:read",
+            "history:review",
+            "history:write",
+            "project:read"
+        ])
+    );
     let row = listed_key(&app, &login, key_id).await;
     assert_eq!(row["project_access"], "granted");
     assert_eq!(row["grants"], json!([]));
@@ -261,6 +271,11 @@ async fn a_new_key_reaches_nothing_until_granted_and_changes_apply_to_the_next_r
         assert_eq!(
             open(&app, project, &legacy, &ALL_SCOPES).await.0,
             StatusCode::OK
+        );
+        // `all` mode never covers events:read (decision 045): only a grant gives it.
+        assert_eq!(
+            open(&app, project, &legacy, &["events:read"]).await.0,
+            StatusCode::FORBIDDEN
         );
     }
     let (_, uniform) = open(&app, p, &granted_key, &["history:read"]).await;
@@ -758,8 +773,14 @@ async fn membership_loss_and_concurrent_changes_never_leave_a_usable_session(poo
     .await;
     assert_eq!(status, StatusCode::OK);
     let token = token_for(&app, p, &device, &["history:read", "project:read"]).await;
-    let files = format!("/projects/{p}/files");
-    assert_eq!(get(&app, &files, &token).await, 200);
+    let lists = [
+        format!("/projects/{p}/files"),
+        format!("/projects/{p}/drafts"),
+        format!("/projects/{p}/change-requests"),
+    ];
+    for list in &lists {
+        assert_eq!(get(&app, list, &token).await, 200, "{list}");
+    }
 
     // Removal from the project: the grant is inert; the key cannot even see its name.
     sqlx::query("delete from space_member where space_id=$1 and identity_id=$2")
@@ -768,7 +789,9 @@ async fn membership_loss_and_concurrent_changes_never_leave_a_usable_session(poo
         .execute(&runtime.pool)
         .await
         .unwrap();
-    assert_eq!(get(&app, &files, &token).await, 403);
+    for list in &lists {
+        assert_eq!(get(&app, list, &token).await, 403, "{list}");
+    }
     assert_eq!(
         open(&app, p, &device, &["history:read"]).await.0,
         StatusCode::FORBIDDEN
@@ -786,7 +809,9 @@ async fn membership_loss_and_concurrent_changes_never_leave_a_usable_session(poo
     );
     // Re-adding the account makes the same grant effective again: nothing was lost.
     member(&runtime.pool, p, editor, "editor").await;
-    assert_eq!(get(&app, &files, &token).await, 200);
+    for list in &lists {
+        assert_eq!(get(&app, list, &token).await, 200, "{list}");
+    }
     let row = listed_key(&app, &editor_login, key_id).await;
     assert_eq!(row["grants"][0]["project_name"], "Membership");
 
@@ -1237,5 +1262,146 @@ async fn starred_projects_show_only_what_the_viewer_can_also_access(pool: PgPool
     assert_eq!(status, StatusCode::OK);
     assert_eq!(many["items"].as_array().unwrap().len(), 100);
     assert_eq!(many["truncated"], true);
+    runtime.close().await;
+}
+
+/// Enroll a key for an AI agent through the real account flow; `mode` as for [`enroll`].
+async fn enroll_agent(
+    app: &Router,
+    login: &str,
+    seed: u8,
+    mode: Option<&str>,
+) -> (StatusCode, Ed25519KeyPair, Uuid) {
+    let key = key(seed);
+    let (status, challenge) = call(
+        app,
+        "POST",
+        "/devices/challenge",
+        Some(login),
+        json!({"public_key":hex::encode(key.public_key().as_ref())}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{challenge}");
+    let challenge: Challenge = serde_json::from_value(challenge).unwrap();
+    let proof = Proof::sign(
+        challenge.clone(),
+        challenge.authority,
+        challenge.identity,
+        &key,
+    )
+    .unwrap();
+    let mut body = json!(proof);
+    body["class"] = json!("agent");
+    if let Some(mode) = mode {
+        body["project_access"] = json!(mode);
+    }
+    let (status, _) = call(app, "POST", "/devices", Some(login), body).await;
+    (status, key, challenge.id)
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_agent_key_never_reaches_a_persons_routes_in_all_mode_or_with_a_stray_grant(
+    pool: PgPool,
+) {
+    let runtime = common::RuntimeDatabase::new(pool.clone()).await;
+    let app = router(runtime.pool.clone());
+    let (owner, login) = actor(&runtime.pool, "owner").await;
+    let p = project(&app, &login, "Agent reach").await;
+
+    // The account cannot put an agent key in all mode, at enrolment or later.
+    let (status, _, _) = enroll_agent(&app, &login, 61, Some("all")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, agent, agent_id) = enroll_agent(&app, &login, 60, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let all = json!({"project_access":"all","confirm_all_projects":true});
+    let (status, body) = mode(&app, &login, agent_id, all.clone()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(
+        listed_key(&app, &login, agent_id).await["project_access"],
+        "granted"
+    );
+
+    // Rows the database could still hold: all mode set before this check, then a grant of
+    // a person's scopes. Tokens with any claims, as only the service key could mint them.
+    let generation: i64 = sqlx::query_scalar("select session_generation from identity where id=$1")
+        .bind(owner)
+        .fetch_one(&runtime.pool)
+        .await
+        .unwrap();
+    let forged = |key: Uuid, scope: &str| {
+        token::mint_project_device(
+            &KEY,
+            &DeviceClaims {
+                identity: owner,
+                key,
+                project: p,
+                session: Uuid::new_v4(),
+                scopes: vec![scope.to_owned()],
+                generation,
+            },
+            3600,
+        )
+        .unwrap()
+    };
+    let routes = [
+        ("GET", format!("/projects/{p}/files"), "project:read"),
+        ("GET", format!("/projects/{p}/activity"), "project:read"),
+        ("GET", format!("/projects/{p}/history/refs"), "history:read"),
+        (
+            "GET",
+            format!("/projects/{p}/staging/storage"),
+            "history:write",
+        ),
+        (
+            "POST",
+            format!("/projects/{p}/history/reviews"),
+            "history:review",
+        ),
+    ];
+    sqlx::query("insert into device_key_access(key_id,project_access) values($1,'all') on conflict(key_id) do update set project_access='all'")
+        .bind(agent_id)
+        .execute(&runtime.owner)
+        .await
+        .unwrap();
+    for (method, uri, scope) in &routes {
+        let (status, _) = call(&app, method, uri, Some(&forged(agent_id, scope)), json!({})).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "all mode: {uri}");
+        assert_eq!(
+            open(&app, p, &agent, &[*scope]).await.0,
+            StatusCode::FORBIDDEN,
+            "issuance: {scope}"
+        );
+    }
+    sqlx::query("update device_key_access set project_access='granted' where key_id=$1")
+        .bind(agent_id)
+        .execute(&runtime.owner)
+        .await
+        .unwrap();
+    sqlx::query("insert into device_key_project_grant(key_id,project_id,scopes,created_by) values($1,$2,$3,$4)")
+        .bind(agent_id)
+        .bind(p)
+        .bind(ALL_SCOPES.to_vec())
+        .bind(owner)
+        .execute(&runtime.owner)
+        .await
+        .unwrap();
+    for (method, uri, scope) in &routes {
+        let (status, _) = call(&app, method, uri, Some(&forged(agent_id, scope)), json!({})).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "stray grant: {uri}");
+    }
+
+    // A person's key in all mode is unchanged, and the agent key still gets its own scope.
+    let (_, person_id, _) = enroll(&app, &login, 62, Some("all")).await;
+    let files = format!("/projects/{p}/files");
+    assert_eq!(
+        get(&app, &files, &forged(person_id, "project:read")).await,
+        200
+    );
+    let (status, body) = grant(&app, &login, agent_id, p, &["content:read"]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        open(&app, p, &agent, &["content:read"]).await.0,
+        StatusCode::OK
+    );
     runtime.close().await;
 }

@@ -759,7 +759,14 @@ async fn only_an_agent_session_with_the_scope_for_this_project_is_accepted(pool:
             .0,
         StatusCode::FORBIDDEN
     );
-    let broad = w.agent_key(&w.owner_login, 22, Some("all")).await;
+    // An agent key can no longer be put in `all` mode; one left there from before still
+    // needs a grant.
+    let broad = w.agent_key(&w.owner_login, 22, None).await;
+    sqlx::query("update device_key_access set project_access='all' where key_id=$1")
+        .bind(broad.key_id)
+        .execute(&w.runtime.owner)
+        .await
+        .unwrap();
     assert_eq!(
         w.open(&broad, w.project, &["content:read"]).await.0,
         StatusCode::FORBIDDEN
@@ -2220,10 +2227,12 @@ async fn enrolment_records_the_key_class_and_nothing_can_change_it(pool: PgPool)
         (json!("person"), Value::Null)
     );
     assert_eq!(listed(legacy_id)["class"], "person");
-    // The scopes offered to a person's key did not change.
+    // The scopes offered to a person's key: the agent scopes are never among them. Decision 045
+    // added the person's scope events:read (migration 0146), which only a grant gives.
     assert_eq!(
         list["scopes"],
         json!([
+            "events:read",
             "history:read",
             "history:review",
             "history:write",

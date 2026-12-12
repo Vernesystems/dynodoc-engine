@@ -840,6 +840,17 @@ async fn device_tokens_resolve_only_with_reach_generation_and_file_access(pool: 
         resolve(mint(owner, owner_key, &["history:read"], 0)).await,
         StatusCode::OK
     );
+    // An AI agent's key never reads as its person, also in `all` mode with a forged token.
+    let agent_key = device(&pool, owner).await;
+    sqlx::query("insert into device_key_class(key_id,class) values($1,'agent')")
+        .bind(agent_key)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        resolve(mint(owner, agent_key, &["history:read"], 0)).await,
+        StatusCode::FORBIDDEN
+    );
     // The agent scope is refused here even for the owner's own key.
     assert_eq!(
         resolve(mint(owner, owner_key, &["content:read"], 0)).await,

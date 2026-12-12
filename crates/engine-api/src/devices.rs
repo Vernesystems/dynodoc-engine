@@ -249,6 +249,10 @@ fn key_class(
     Ok(Some((class, label.map(str::to_owned), kind)))
 }
 
+/// An AI agent's key reaches only the projects its person grants it.
+const AGENT_ALL: &str =
+    "An AI agent's key reaches only the projects you grant it; all projects is for a person's key";
+
 fn access_mode(value: &str) -> Result<&'static str, ApiError> {
     match value {
         "granted" => Ok("granted"),
@@ -296,6 +300,9 @@ async fn register(
         return Ok(Json(
             json!({"id":proof.challenge.id,"public_key":proof.challenge.public_key,"project_access":current,"class":current_class}),
         ));
+    }
+    if mode == "all" && matches!(&class, Some((class, _, _)) if *class == "agent") {
+        return Err(bad(AGENT_ALL));
     }
     let challenge: Option<Value> = sqlx::query_scalar("delete from device_enrollment_challenge where id=$1 and identity_id=$2 and expires_at>clock_timestamp() returning challenge")
         .bind(proof.challenge.id).bind(auth.identity_id).fetch_optional(&mut *tx).await?;
@@ -418,8 +425,9 @@ async fn own_key(
 #[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 struct GrantRequest {
-    /// A person's key: one or more of `project:read`, `history:read`, `history:write`,
-    /// `history:review`. An agent key: `content:read`, alone or with `content:propose` and
+    /// A person's key: one or more of `project:read`, `events:read`, `history:read`,
+    /// `history:write`, `history:review` (`events:read` reads a file's whole edit history and
+    /// is never covered by `all` mode, so only a grant gives it). An agent key: `content:read`, alone or with `content:propose` and
     /// `content:submit` (which imply neither each other nor the read scope, but need it: a
     /// preview shows the text it changes). The two sets never mix.
     scopes: Vec<String>,
@@ -440,7 +448,7 @@ async fn set_grant(
         return Err(bad("content:propose and content:submit need content:read: a preview shows the text it changes"));
     }
     let scopes = normalize_scopes(&input.scopes).map_err(|_| {
-        bad("Choose one or more of project:read, history:read, history:write, history:review, or content:read, content:propose and content:submit for an agent key")
+        bad("Choose one or more of project:read, events:read, history:read, history:write, history:review, or content:read, content:propose and content:submit for an agent key")
     })?;
     if input
         .expires_in_days
@@ -563,7 +571,7 @@ struct AccessRequest {
     confirm_all_projects: bool,
 }
 
-#[utoipa::path(operation_id="device_access_set", patch, path="/devices/{key_id}", tag="devices", params(("key_id"=Uuid,Path,description="Own device key")), request_body=AccessRequest, security(("paseto"=[])), responses((status=200, description="The key's mode; changed is false when it already had this mode. Existing grants are kept", body=Value),(status=400, description="Unknown mode, or all without confirm_all_projects"),(status=401, description="Account sign-in required; a device token is refused"),(status=404, description="No such own key"),(status=409, description="Key revoked")))]
+#[utoipa::path(operation_id="device_access_set", patch, path="/devices/{key_id}", tag="devices", params(("key_id"=Uuid,Path,description="Own device key")), request_body=AccessRequest, security(("paseto"=[])), responses((status=200, description="The key's mode; changed is false when it already had this mode. Existing grants are kept", body=Value),(status=400, description="Unknown mode, all without confirm_all_projects, or all for an AI agent's key"),(status=401, description="Account sign-in required; a device token is refused"),(status=404, description="No such own key"),(status=409, description="Key revoked")))]
 async fn set_access(
     State(state): State<AppState>,
     auth: AuthContext,
@@ -581,6 +589,17 @@ async fn set_access(
     account_lock(&mut tx, &auth).await?;
     if own_key(&mut tx, auth.identity_id, key).await? {
         return Err(conflict("The key is revoked"));
+    }
+    if mode == "all" {
+        let agent_key: bool = sqlx::query_scalar(
+            "select exists(select 1 from device_key_class where key_id=$1 and class='agent')",
+        )
+        .bind(key)
+        .fetch_one(&mut *tx)
+        .await?;
+        if agent_key {
+            return Err(bad(AGENT_ALL));
+        }
     }
     let current: String = sqlx::query_scalar(
         "select coalesce((select project_access from device_key_access where key_id=$1),'granted')",

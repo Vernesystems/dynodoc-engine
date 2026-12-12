@@ -21,8 +21,8 @@ value problem). Timestamps are RFC 3339.
 
 | Name | Meaning |
 |---|---|
-| `project_access` | `granted` (default for every new key): the key reaches only projects with an active grant, and only the granted scopes. `all`: the key reaches every project the account can currently access with any scope, as before schema 40. Every key that existed before schema 40 is `all` until its owner changes it. |
-| Scope | One of `project:read`, `history:read`, `history:write`, `history:review`. Independent: none implies another. `history:review` is new in schema 40 and is the only scope that may record a review decision (`POST /projects/{id}/history/reviews`). |
+| `project_access` | `granted` (default for every new key): the key reaches only projects with an active grant, and only the granted scopes. `all`: the key reaches every project the account can currently access with any scope, as before schema 40, except the scopes that read file content (`events:read`, and the agent `content:*` scopes), which always need a grant. Every key that existed before schema 40 is `all` until its owner changes it. An AI agent's key cannot be put in `all` mode (`400`, at enrolment and on `PATCH`), and a key's class is checked again on every request: an agent key reaches only the agent scopes and a person's key never does, whatever mode or grant rows the key has. |
+| Scope | One of `project:read`, `events:read`, `history:read`, `history:write`, `history:review`. Independent: none implies another. `events:read` (decision 045, schema 146) reads a file's full event history, which is its content, including text deleted later: `all` mode never covers it, so it always needs an explicit grant, and only a person's key may hold it. `history:review` is new in schema 40 and is the only scope that may record a review decision (`POST /projects/{id}/history/reviews`). |
 | Grant | An active row per (key, project): a non-empty set of scopes. At most 50 active grants per key. Revocation keeps the row and records when. |
 | Membership | A grant never replaces the account's project role. Every request still re-reads the role, file floors, policy and review rules. A grant for a project the account has left is inert. |
 
@@ -42,8 +42,8 @@ changed behind their owner's back.
 { "challenge": {...}, "signature": "...", "project_access": "granted" }
 ```
 
-`project_access` is `granted` when omitted. Any other value is 400. The field is not
-part of the signed proof. An exact retry of an already enrolled active key returns the
+`project_access` is `granted` when omitted. Any other value is 400, and so is `all` for
+a key enrolled with `"class": "agent"`. The field is not part of the signed proof. An exact retry of an already enrolled active key returns the
 existing key and **does not** change its mode. Response:
 `{ "id": uuid, "public_key": "hex", "project_access": "granted" | "all" }`.
 
@@ -55,7 +55,7 @@ Existing members are unchanged. New members:
 {
   "authority": "uuid", "identity": "uuid", "active_limit": 20, "total_limit": 128,
   "grant_limit": 50,
-  "scopes": ["project:read", "history:read", "history:write", "history:review"],
+  "scopes": ["events:read", "history:read", "history:review", "history:write", "project:read"],
   "keys": [{
     "id": "uuid", "public_key": "hex", "registered_at": "...", "revoked_at": null,
     "project_access": "granted",
@@ -76,7 +76,11 @@ Existing members are unchanged. New members:
   of that project (the grant is inert; show it as "no access" and offer removal). The
   name of a project the account cannot see is never returned.
 - With `project_access: "all"` grants may still exist (they take effect again if the
-  owner switches back to `granted`). Show them as "not used while All projects".
+  owner switches back to `granted`). Show them as "not used while All projects", except
+  their `events:read`, which `all` mode never covers and so stays in use from the grant.
+  A session is issued only when every asked scope is reachable the same way: an `all`
+  key whose grant is `["events:read"]` gets `events:read` alone or the other scopes
+  alone, not both in one session (it fails closed).
 
 ## `PUT /devices/{key_id}/projects/{project_id}`
 
@@ -115,6 +119,8 @@ Request: `{ "project_access": "granted" | "all", "confirm_all_projects": true }`
   (also when the key is already `all`, so a client cannot depend on the no-op).
   Show a warning that a copy of this key file can then open every project the
   account can access.
+- Switching an AI agent's key to `all` is 400: it reaches only the projects its person
+  grants it.
 - Switching to `granted` needs no confirmation and keeps existing grants (a switch
   back to `all` and again to `granted` loses nothing).
 - `confirm_all_projects` is ignored for `granted`.
@@ -204,8 +210,9 @@ key may ever hold, so a signing key file cannot be re-purposed.
   independent of the other scopes. `PUT /devices/{key}/projects/{project}` with `content:read`
   on a person's key is 400, and with any other scope on an agent key is 400. Issuance
   (`POST /projects/{id}/device-sessions`) gives the same mix the uniform 403.
-- The `all` mode never covers `content:read`: even an agent key in `all` mode needs an
-  active grant for the project, checked at issuance and on every request.
+- The `all` mode never covers `content:read`: a legacy agent key left in `all` mode still
+  needs an active grant for the project, checked at issuance and on every request (an
+  agent key can no longer be put in `all` mode).
 - A session with `content:read` is accepted only by the agent routes
   (`/projects/{id}/agent/...`, behind `AGENT_GATEWAY=on`); every other route refuses it, and
   the agent routes refuse every other credential.

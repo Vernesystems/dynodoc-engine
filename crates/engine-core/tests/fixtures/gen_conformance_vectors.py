@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Independent generator for conformance-v1.json (Python standard library only).
+"""Independent generator for conformance-v1.json and project-revision-v1.json (Python
+standard library only).
 
-Run:  python -I gen_conformance_vectors.py      (rewrites conformance-v1.json next to
-this file; the output is deterministic, so a clean `git diff` afterwards shows the
+Run:  python -I gen_conformance_vectors.py      (rewrites both files next to this file; the output is deterministic, so a clean `git diff` afterwards shows the
 committed file is reproduced.)
 
 These are the wire-level vectors other engines pin (docs/CONSUMER-CONTRACT.md). Nothing
@@ -26,7 +26,12 @@ rules:
     scalars moves through a text edit's ops. Text inserted exactly at a boundary stays
     outside, text inserted strictly inside extends it; a deletion that overlaps the range,
     or that holds an empty range strictly inside it, leaves it unresolved (null). An
-    empty range stays before text inserted at it.
+    empty range stays before text inserted at it;
+  * project revision id (in project-revision-v1.json, so conformance-v1.json stays as
+    tagged): SHA-256 over "dynodoc.project-revision\\0v1\\0", the project's 16 UUID bytes,
+    then for each document head in document-UUID byte order the document's 16 UUID
+    bytes, its seq as u64 big-endian and its 32-byte chain hash. A document without
+    events is seq 0 with the zero hash.
 
 Both this script and the Rust code were written from the same rules; the vectors catch
 an implementation drift between them, not a misreading both share.
@@ -153,6 +158,26 @@ ANCHORS = [
 ]
 
 
+def project_revision(project, heads):
+    out = b"dynodoc.project-revision\0v1\0" + uuid.UUID(project).bytes
+    for h in sorted(heads, key=lambda h: uuid.UUID(h["document"]).bytes):
+        out += uuid.UUID(h["document"]).bytes + struct.pack(">Q", h["seq"]) + bytes.fromhex(h["chain_hash"])
+    return sha256(out)
+
+
+def revision_cases(chain):
+    project = "0190f2c4-7d3e-7a10-9c55-0123456789ab"
+    a = {"document": "ffffffff-0000-4000-8000-000000000001", "seq": len(chain), "chain_hash": chain[-1]["chain_hash"]}
+    b = {"document": "00000000-0000-4000-8000-000000000002", "seq": 1, "chain_hash": chain[0]["chain_hash"]}
+    empty = {"document": "7fffffff-0000-4000-8000-000000000003", "seq": 0, "chain_hash": ZERO.hex()}
+    return [
+        ("project without documents", project, []),
+        ("one document without events", project, [empty]),
+        ("three documents, listed out of byte order", project, [a, empty, b]),
+        ("the same heads in another project", "0190f2c4-7d3e-7a10-9c55-0123456789ac", [a, empty, b]),
+    ]
+
+
 def main():
     chain, prev = [], ZERO
     for event_type, target, payload, actor in EVENTS:
@@ -182,10 +207,19 @@ def main():
         "merkle_root": [{"name": n, "nodes": nodes, "root": merkle_root(nodes).hex()} for n, nodes in STATES],
         "range_anchor": [{"name": n, "ops": ops, "start": a, "end": b, "mapped": map_range(ops, a, b)} for n, ops, a, b in ANCHORS],
     }
+    revisions = {
+        "schema": "dynodoc.engine.project-revision.v1",
+        "description": "Independent Python hashlib/struct vectors (gen_conformance_vectors.py); never regenerate to hide codec drift.",
+        "revisions": [
+            {"name": n, "project": p, "heads": heads, "id": project_revision(p, heads).hex()}
+            for n, p, heads in revision_cases(chain)
+        ],
+    }
     here = os.path.dirname(os.path.abspath(__file__))
-    with open(os.path.join(here, "conformance-v1.json"), "w", encoding="utf-8", newline="\n") as f:
-        json.dump(doc, f, ensure_ascii=False, indent=2)
-        f.write("\n")
+    for name, value in (("conformance-v1.json", doc), ("project-revision-v1.json", revisions)):
+        with open(os.path.join(here, name), "w", encoding="utf-8", newline="\n") as f:
+            json.dump(value, f, ensure_ascii=False, indent=2)
+            f.write("\n")
 
 
 if __name__ == "__main__":

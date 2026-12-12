@@ -1,5 +1,5 @@
-//! Project activity, contributors, file last-change, profile calendars and the
-//! administrator project/audit review, through the real router and the restricted
+//! Project activity, contributors, file last-change, the project revision vector, profile
+//! calendars and the administrator project/audit review, through the real router and the restricted
 //! runtime login. Requires a reachable Postgres (DATABASE_URL).
 
 use axum::body::{to_bytes, Body};
@@ -1066,5 +1066,390 @@ async fn project_request_notifications_require_current_watch_and_membership(pool
             .await
             .unwrap();
     assert_eq!(recipients, vec![editor_id]);
+    runtime.close().await;
+}
+
+/// Backlog B3: one call returns every live file's head; a sync client that holds the same
+/// heads (from `/documents/{id}/provenance`) computes the same revision id; a transaction
+/// that writes two files moves the vector whole, never half.
+#[sqlx::test(migrations = "../../migrations")]
+async fn project_revision_vector_moves_whole_and_is_recomputable(pool: PgPool) {
+    use engine_core::project_revision::{id as revision_id, Head};
+    let runtime = common::RuntimeDatabase::new(pool.clone()).await;
+    let router = app(state(runtime.pool.clone(), ""));
+    let (maya, maya_id) = person(&pool, "maya@example.test", "Maya Chen").await;
+    let (sam, _) = person(&pool, "sam@example.test", "Sam Okoye").await;
+    let (stranger, _) = person(&pool, "outsider@example.test", "Out Sider").await;
+    let pid = project(&router, &maya, "Series", &[("sam@example.test", "editor")]).await;
+    let (one, block_one) = document(&router, &maya, "Chapter one").await;
+    let (two, block_two) = document(&router, &maya, "Chapter two").await;
+    let (_, empty) = post(&router, "/documents", &maya, json!({"title":"Bible"})).await;
+    let empty = Uuid::parse_str(empty["id"].as_str().unwrap()).unwrap();
+    for doc in [one, two, empty] {
+        move_into(&router, &maya, doc, &pid).await;
+    }
+    let uri = format!("/projects/{pid}/revision");
+    assert_eq!(get(&router, &uri, &stranger).await.0, StatusCode::FORBIDDEN);
+
+    let (status, before) = get(&router, &uri, &sam).await;
+    assert_eq!(status, StatusCode::OK, "{before}");
+    assert_eq!(before["project_id"], pid);
+    assert_eq!(before["sealed"], json!([]));
+    let docs = before["documents"].as_array().unwrap();
+    let mut ids: Vec<Uuid> = vec![one, two, empty];
+    ids.sort();
+    let listed: Vec<Uuid> = docs
+        .iter()
+        .map(|d| Uuid::parse_str(d["document_id"].as_str().unwrap()).unwrap())
+        .collect();
+    assert_eq!(listed, ids, "sorted by document id");
+    let empty_row = docs
+        .iter()
+        .find(|d| d["document_id"] == empty.to_string())
+        .unwrap();
+    assert_eq!(empty_row["head_seq"], 0);
+    assert_eq!(empty_row["chain_hash"], "0".repeat(64));
+    assert!(docs.iter().all(|d| d["state_root"].is_null()), "{before}");
+
+    // What a sync client holds: each file's checkpoint head.
+    let mut heads = Vec::new();
+    for doc in [one, two, empty] {
+        let (status, c) = get(&router, &format!("/documents/{doc}/provenance"), &sam).await;
+        assert_eq!(status, StatusCode::OK, "{c}");
+        heads.push(Head {
+            document: doc,
+            seq: c["through_seq"].as_u64().unwrap(),
+            chain_hash: hex::decode(c["chain_hash"].as_str().unwrap_or(&"0".repeat(64)))
+                .unwrap()
+                .try_into()
+                .unwrap(),
+        });
+    }
+    let pid_uuid = Uuid::parse_str(&pid).unwrap();
+    assert_eq!(
+        engine_core::hashing::hex(&revision_id(pid_uuid, &heads).unwrap()),
+        before["revision"].as_str().unwrap()
+    );
+
+    // A cross-file batch: two files in one transaction. Until it commits the vector
+    // is unchanged; afterwards both heads have moved.
+    let mut tx = pool.begin().await.unwrap();
+    for (doc, block) in [(one, &block_one), (two, &block_two)] {
+        engine_core::log::append_in_tx(
+            &mut tx,
+            engine_shared::DocumentId(doc),
+            &engine_shared::EventPayload::FieldEdited {
+                node_id: engine_shared::NodeId(block.clone()),
+                field: "label".into(),
+                value: json!("Renamed together"),
+            },
+            engine_shared::IdentityId(maya_id),
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(get(&router, &uri, &sam).await.1, before);
+    tx.commit().await.unwrap();
+    let (_, after) = get(&router, &uri, &sam).await;
+    assert_ne!(after["revision"], before["revision"]);
+    for doc in [one, two] {
+        let row = |v: &Value| {
+            v["documents"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|d| d["document_id"] == doc.to_string())
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(row(&after)["head_seq"], 3);
+        assert_ne!(row(&after)["chain_hash"], row(&before)["chain_hash"]);
+    }
+
+    // A checkpoint at the head reports its state root; the id does not change.
+    let taken = engine_core::shared_checkpoint::postgres::take(
+        &pool,
+        engine_shared::DocumentId(one),
+        3,
+        engine_core::shared_checkpoint::Limits::default(),
+    )
+    .await
+    .unwrap();
+    let (_, checked) = get(&router, &uri, &sam).await;
+    assert_eq!(checked["revision"], after["revision"]);
+    let row = checked["documents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["document_id"] == one.to_string())
+        .unwrap();
+    assert_eq!(row["state_root"], taken.root.as_str());
+    assert_eq!(row["state_codec"], 1);
+
+    // A file moved to the trash leaves the vector.
+    let (status, body) = post(
+        &router,
+        &format!("/documents/{two}/trash"),
+        &maya,
+        json!({"deleted":true}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, trashed) = get(&router, &uri, &sam).await;
+    assert_eq!(trashed["documents"].as_array().unwrap().len(), 2);
+    assert_ne!(trashed["revision"], checked["revision"]);
+    runtime.close().await;
+}
+
+/// Frames of a project stream up to and including the next `cursor` frame: the events as
+/// `(document, seq)` and that cursor. Fails after `wait` without one.
+async fn until_cursor(
+    body: &mut axum::body::BodyDataStream,
+    buffer: &mut String,
+    wait: std::time::Duration,
+) -> (Vec<(Uuid, i64)>, String) {
+    use futures::StreamExt;
+    let mut events = Vec::new();
+    loop {
+        while let Some(end) = buffer.find("\n\n") {
+            let frame: String = buffer.drain(..end + 2).collect();
+            let field = |name: &str| {
+                frame
+                    .lines()
+                    .find_map(|l| l.strip_prefix(name))
+                    .map(str::to_owned)
+            };
+            match field("event: ").as_deref() {
+                Some("cursor") => return (events, field("id: ").unwrap()),
+                Some("removed") | None => {}
+                Some(_) => {
+                    // Only cursor frames carry an SSE id, so `Last-Event-ID` is always a cursor.
+                    assert!(field("id:").is_none(), "{frame}");
+                    let data: Value = serde_json::from_str(&field("data: ").unwrap()).unwrap();
+                    events.push((
+                        Uuid::parse_str(data["document_id"].as_str().unwrap()).unwrap(),
+                        data["seq"].as_i64().unwrap(),
+                    ));
+                }
+            }
+        }
+        let chunk = tokio::time::timeout(wait, body.next())
+            .await
+            .expect("a cursor frame in time")
+            .expect("the stream is open")
+            .unwrap();
+        buffer.push_str(&String::from_utf8_lossy(&chunk));
+    }
+}
+
+/// Frames up to the first cursor frame that follows at least `n` events.
+async fn until_events(
+    body: &mut axum::body::BodyDataStream,
+    buffer: &mut String,
+    n: usize,
+    wait: std::time::Duration,
+) -> (Vec<(Uuid, i64)>, String) {
+    let mut all = Vec::new();
+    loop {
+        let (events, cursor) = until_cursor(body, buffer, wait).await;
+        all.extend(events);
+        if all.len() >= n {
+            return (all, cursor);
+        }
+    }
+}
+
+async fn open_stream(
+    router: &Router,
+    pid: &str,
+    token: &str,
+    since: Option<&str>,
+) -> (StatusCode, axum::body::BodyDataStream) {
+    let uri = match since {
+        Some(s) => format!("/projects/{pid}/stream?since={s}"),
+        None => format!("/projects/{pid}/stream"),
+    };
+    let req = Request::builder()
+        .uri(uri)
+        .header(header::AUTHORIZATION, token)
+        .body(Body::empty())
+        .unwrap();
+    let resp = router.clone().oneshot(req).await.unwrap();
+    (resp.status(), resp.into_body().into_data_stream())
+}
+
+/// Backlog B5: a project of 250 files, replayed from the empty cursor, resumed after a
+/// disconnect with nothing lost or repeated, and pushed live. Timings are printed.
+#[sqlx::test(migrations = "../../migrations")]
+async fn project_stream_resumes_without_loss_over_250_files(pool: PgPool) {
+    use engine_shared::{DocumentId, EventPayload, IdentityId};
+    let runtime = common::RuntimeDatabase::new(pool.clone()).await;
+    let state = state(runtime.pool.clone(), "");
+    let router = app(state.clone());
+    let (maya, maya_id) = person(&pool, "maya@example.test", "Maya Chen").await;
+    let (stranger, _) = person(&pool, "outsider@example.test", "Out Sider").await;
+    let pid = project(&router, &maya, "Saga", &[]).await;
+    let pid_uuid = Uuid::parse_str(&pid).unwrap();
+    let docs: Vec<Uuid> = sqlx::query_scalar("insert into document(title,created_by,space_id) select 'Chapter '||n,$1,$2 from generate_series(1,250) n returning id")
+        .bind(maya_id)
+        .bind(pid_uuid)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    let note = |n: i64| EventPayload::CommentAdded {
+        node_id: None,
+        body: format!("note {n}"),
+    };
+    let mut tx = pool.begin().await.unwrap();
+    for (i, doc) in docs.iter().enumerate() {
+        // One file has more events than a storage page (100).
+        for n in 1..=if i == 3 { 150 } else { 4 } {
+            engine_core::log::append_in_tx(
+                &mut tx,
+                DocumentId(*doc),
+                &note(n),
+                IdentityId(maya_id),
+            )
+            .await
+            .unwrap();
+        }
+    }
+    tx.commit().await.unwrap();
+
+    assert_eq!(
+        open_stream(&router, &pid, &stranger, None).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        open_stream(&router, &pid, &maya, Some("not-a-cursor"))
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+    let wait = std::time::Duration::from_secs(30);
+
+    // The empty cursor ("AQ"): every file from its first event, each in order. The catch-up
+    // sends a cursor every ten pages; dropping the connection after the first one and
+    // resuming from it gives the rest, with nothing missing and nothing repeated.
+    let started = std::time::Instant::now();
+    let (status, mut body) = open_stream(&router, &pid, &maya, Some("AQ")).await;
+    assert_eq!(status, StatusCode::OK);
+    let mut buffer = String::new();
+    let (mut events, partial) = until_cursor(&mut body, &mut buffer, wait).await;
+    assert!(
+        !events.is_empty() && events.len() < 1146,
+        "{}",
+        events.len()
+    );
+    drop(body);
+    let (_, mut body) = open_stream(&router, &pid, &maya, Some(&partial)).await;
+    let mut buffer = String::new();
+    let (rest, first) = until_events(&mut body, &mut buffer, 1146 - events.len(), wait).await;
+    events.extend(rest);
+    eprintln!(
+        "project stream replay: {} events of 250 files in {} ms (not asserted)",
+        events.len(),
+        started.elapsed().as_millis()
+    );
+    assert_eq!(events.len(), 1146);
+    let mut per_file: std::collections::HashMap<Uuid, Vec<i64>> = Default::default();
+    for (doc, seq) in &events {
+        per_file.entry(*doc).or_default().push(*seq);
+    }
+    assert_eq!(per_file.len(), 250);
+    assert_eq!(per_file[&docs[3]], (1..=150).collect::<Vec<i64>>());
+    assert!(docs
+        .iter()
+        .filter(|d| **d != docs[3])
+        .all(|d| per_file[d] == [1, 2, 3, 4]));
+    drop(body);
+
+    // Disconnected: 50 files gain an event. The resume sends exactly those.
+    for doc in &docs[4..54] {
+        engine_core::log::append(&pool, DocumentId(*doc), &note(5), IdentityId(maya_id))
+            .await
+            .unwrap();
+    }
+    let started = std::time::Instant::now();
+    let (_, mut body) = open_stream(&router, &pid, &maya, Some(&first)).await;
+    let mut buffer = String::new();
+    let (events, second) = until_events(&mut body, &mut buffer, 50, wait).await;
+    eprintln!(
+        "project stream resume: {} events in {} ms (not asserted)",
+        events.len(),
+        started.elapsed().as_millis()
+    );
+    let mut resumed: Vec<(Uuid, i64)> = docs[4..54].iter().map(|d| (*d, 5)).collect();
+    resumed.sort();
+    let mut got = events.clone();
+    got.sort();
+    assert_eq!(got, resumed);
+    drop(body);
+
+    // `Last-Event-ID` resumes too.
+    let req = Request::builder()
+        .uri(format!("/projects/{pid}/stream"))
+        .header(header::AUTHORIZATION, &maya)
+        .header("last-event-id", &second)
+        .body(Body::empty())
+        .unwrap();
+    let resp = router.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let mut body = resp.into_body().into_data_stream();
+    let mut buffer = String::new();
+    let (events, again) = until_cursor(&mut body, &mut buffer, wait).await;
+    assert!(events.is_empty());
+    assert_eq!(again, second);
+
+    // Live: a committed write is pushed, then a cursor that includes it.
+    let written =
+        engine_core::log::append(&pool, DocumentId(docs[7]), &note(6), IdentityId(maya_id))
+            .await
+            .unwrap();
+    state.subscriptions.publish(DocumentId(docs[7]), written);
+    let pushed = std::time::Instant::now();
+    let (events, live) =
+        until_cursor(&mut body, &mut buffer, std::time::Duration::from_secs(2)).await;
+    eprintln!(
+        "project stream push: {} ms (not asserted)",
+        pushed.elapsed().as_millis()
+    );
+    assert_eq!(events, vec![(docs[7], 6)]);
+    assert_ne!(live, second);
+    drop(body);
+
+    // Without a cursor the stream starts at the current heads.
+    let (_, mut body) = open_stream(&router, &pid, &maya, None).await;
+    let mut buffer = String::new();
+    let (events, now) = until_cursor(&mut body, &mut buffer, wait).await;
+    assert!(events.is_empty());
+    assert_eq!(now, live);
+
+    // At most four project streams per person.
+    let mut open = vec![body];
+    for _ in 0..3 {
+        let (status, body) = open_stream(&router, &pid, &maya, None).await;
+        assert_eq!(status, StatusCode::OK);
+        open.push(body);
+    }
+    assert_eq!(
+        open_stream(&router, &pid, &maya, None).await.0,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    open.pop();
+    let (status, body) = open_stream(&router, &pid, &maya, None).await;
+    assert_eq!(status, StatusCode::OK);
+    drop(body);
+    drop(open);
+
+    // A position past a file's head (seq 6 on a file at seq 4) is refused.
+    let mut ahead = vec![1u8];
+    ahead.extend_from_slice(docs[8].as_bytes());
+    ahead.push(6);
+    let ahead = base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, ahead);
+    assert_eq!(
+        open_stream(&router, &pid, &maya, Some(&ahead)).await.0,
+        StatusCode::BAD_REQUEST
+    );
     runtime.close().await;
 }

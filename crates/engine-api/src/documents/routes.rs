@@ -238,8 +238,19 @@ pub async fn list_events(
     Query(query): Query<EventsQuery>,
     auth: AuthContext,
 ) -> Result<Json<Page<Event>>, ApiError> {
+    events_page(&state, id, auth.identity_id, query).await
+}
+
+/// One page of the document's events, read as `identity` (a document member). Shared with
+/// the project-prefixed route `GET /projects/{id}/documents/{document}/events` (decision 045).
+pub(crate) async fn events_page(
+    state: &AppState,
+    id: Uuid,
+    identity: Uuid,
+    query: EventsQuery,
+) -> Result<Json<Page<Event>>, ApiError> {
     let document_id = DocumentId(id);
-    require_role(&state.pool, document_id, IdentityId(auth.identity_id)).await?;
+    require_role(&state.pool, document_id, IdentityId(identity)).await?;
     if !store::document_exists(&state.pool, document_id).await? {
         return Err(ApiError::NotFound);
     }

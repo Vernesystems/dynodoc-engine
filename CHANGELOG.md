@@ -2,6 +2,39 @@
 
 ## Unreleased
 
+### Terminal-client reads, `events:read` and the key-class re-check (decision 045) - 2026-12-02
+
+- `GET /projects/{id}/change-requests` and `/drafts` accept a `project:read` device session,
+  read as the same person.
+- `GET /projects/{id}/documents/{document}/verify` (`project:read`) and `.../events` (the new
+  person scope `events:read`), for a live file inside the token's project. `events:read`
+  reads the file's whole content history, so a key's `all` mode never covers it; only an
+  explicit grant gives it, and only to a person's key. Migration 0146 widens the scope
+  checks (additive).
+- `key_reaches` checks the key's class on every request: an AI agent's key reaches only
+  `content:*`, a person's key never does. `all` mode is refused for an agent key (400).
+- Ported from Vernesystems/dynodoc #35, #36 and #38.
+
+### Project change feed (backlog B5) - 2026-12-02
+
+- `GET /projects/{id}/stream` (SSE, account logins of project members): every live file's
+  events in one feed, resumable from a cursor token (the per-file seq vector) given as
+  `?since=` or `Last-Event-ID`. Gaps and lagging channels are read from storage; files that
+  join or leave are picked up every 60 seconds (docs/PROJECT-REVISION.md). A 250-file
+  replay, resume and live-push test. No migration, event or change to existing responses.
+- Not built: MCP `resources.subscribe` (needs a decision on agent access to project heads).
+
+### Project revision vector (backlog B3) - 2026-12-02
+
+- `GET /projects/{id}/revision` (`project:read`): every live, readable file's event-chain
+  head `(head_seq, chain_hash)`, the checkpoint state root at that head when one exists,
+  and a content-addressed revision id, read in one snapshot so a transaction that writes
+  several files moves the vector whole (docs/PROJECT-REVISION.md).
+- `engine_core::project_revision::id` (pure): the id from heads alone, so a synced client
+  or another engine computes the same id. Vectors in `project-revision-v1.json`, written by
+  the independent generator; `conformance-v1.json` is unchanged.
+- No migration, event, stored row or change to existing responses.
+
 ## engine-v0.2.0 - 2026-12-01
 
 The first release under the [consumer contract](docs/CONSUMER-CONTRACT.md). Everything
