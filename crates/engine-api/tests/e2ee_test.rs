@@ -996,7 +996,9 @@ async fn an_encrypted_project_keeps_content_and_keys_off_the_service(pool: PgPoo
         needles.push(hex::encode(keys::meta_key(root).unwrap().as_bytes()));
     }
     for m in [&alice, &bob, &carol] {
-        needles.push(hex::encode(m.enc.secret().unwrap().as_bytes()));
+        // hpke 0.15 clamps X25519 private keys when serializing them, which changes only
+        // the first and last bytes: the middle 30 match a stored key either way.
+        needles.push(hex::encode(&m.enc.secret().unwrap().as_bytes()[1..31]));
     }
     let tables: Vec<String> = sqlx::query_scalar("select table_name::text from information_schema.tables where table_schema='public' and table_type='BASE TABLE'").fetch_all(&pool).await.unwrap();
     for t in tables {

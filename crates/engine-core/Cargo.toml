@@ -23,7 +23,6 @@ local = [
     "dep:futures",
     "dep:miniz_oxide",
     "dep:hpke",
-    "dep:rand_core",
     "dep:zeroize",
     "dep:subtle",
     "dep:vsss-rs",
@@ -46,7 +45,6 @@ test-support = []
 engine-shared = { path = "../engine-shared", default-features = false }
 # Encrypted projects (decision 035); the E2EE module needs persistence.
 hpke = { workspace = true, optional = true }
-rand_core = { workspace = true, optional = true }
 zeroize = { workspace = true, optional = true }
 subtle = { workspace = true, optional = true }
 vsss-rs = { workspace = true, optional = true }
