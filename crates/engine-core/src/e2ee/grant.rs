@@ -13,10 +13,10 @@ use hpke::{
     aead::AesGcm256, kdf::HkdfSha256, kem::X25519HkdfSha256, Deserializable, Kem, OpModeR, OpModeS,
     Serializable,
 };
-use std::convert::Infallible;
 use ring::signature::Ed25519KeyPair;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::convert::Infallible;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
