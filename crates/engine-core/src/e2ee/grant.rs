@@ -7,6 +7,8 @@
 //! covers it), and the record's `recipients_digest` hashes each grant's `enc || ciphertext`
 //! under its own label rather than the whole grant.
 use super::{canonical, hex, keys::Key, sha256, unhex, Error};
+use getrandom::rand_core::{CryptoRng, TryCryptoRng, TryRng, UnwrapErr};
+use getrandom::SysRng;
 use hpke::{
     aead::AesGcm256, kdf::HkdfSha256, kem::X25519HkdfSha256, Deserializable, Kem, OpModeR, OpModeS,
     Serializable,
@@ -14,6 +16,7 @@ use hpke::{
 use ring::signature::Ed25519KeyPair;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::convert::Infallible;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -241,7 +244,9 @@ impl Grant {
     /// Fill `enc`, `ciphertext` and `signature` for `secret` (a 32-byte root, or the
     /// canonical delegation list).
     pub fn seal(self, secret: &[u8], creator: &Ed25519KeyPair) -> Result<Self, Error> {
-        self.seal_with(secret, creator, &mut rand_core::OsRng)
+        // hpke takes an infallible generator, so an OS generator failure panics here, as
+        // rand_core 0.6's OsRng did before (and as the escrow split does).
+        self.seal_with(secret, creator, &mut UnwrapErr(SysRng))
     }
 
     /// [`Grant::seal`] with a fixed ephemeral key seed, for published test vectors only.
@@ -254,7 +259,7 @@ impl Grant {
         self.seal_with(secret, creator, &mut FixedIkm(ikm, 0))
     }
 
-    fn seal_with<R: rand_core::CryptoRng + rand_core::RngCore>(
+    fn seal_with<R: CryptoRng>(
         mut self,
         secret: &[u8],
         creator: &Ed25519KeyPair,
@@ -264,7 +269,7 @@ impl Grant {
         let recipient =
             <K as Kem>::PublicKey::from_bytes(&unhex::<32>(&self.recipient_key, "recipient key")?)
                 .map_err(|_| Error::Malformed("recipient key"))?;
-        let (enc, ct) = hpke::single_shot_seal::<AesGcm256, HkdfSha256, K, _>(
+        let (enc, ct) = hpke::single_shot_seal_with_rng::<AesGcm256, HkdfSha256, K>(
             &OpModeS::Base,
             &recipient,
             &self.info(),
@@ -428,25 +433,23 @@ pub(crate) fn decode_hex(value: &str) -> Result<Vec<u8>, Error> {
 
 /// Supplies one fixed 32-byte ephemeral seed: published vectors only.
 struct FixedIkm([u8; 32], usize);
-impl rand_core::RngCore for FixedIkm {
-    fn next_u32(&mut self) -> u32 {
-        rand_core::impls::next_u32_via_fill(self)
+impl TryRng for FixedIkm {
+    type Error = Infallible;
+    fn try_next_u32(&mut self) -> Result<u32, Infallible> {
+        getrandom::rand_core::utils::next_word_via_fill(self)
     }
-    fn next_u64(&mut self) -> u64 {
-        rand_core::impls::next_u64_via_fill(self)
+    fn try_next_u64(&mut self) -> Result<u64, Infallible> {
+        getrandom::rand_core::utils::next_word_via_fill(self)
     }
-    fn fill_bytes(&mut self, dest: &mut [u8]) {
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), Infallible> {
         for byte in dest {
             *byte = self.0[self.1 % 32];
             self.1 += 1;
         }
-    }
-    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand_core::Error> {
-        self.fill_bytes(dest);
         Ok(())
     }
 }
-impl rand_core::CryptoRng for FixedIkm {}
+impl TryCryptoRng for FixedIkm {}
 
 /// HPKE base-mode seal and open with this suite, for other constructions that deliver one
 /// payload to one X25519 key (the ledger relay, decision 035). Returns `enc || ciphertext`.
@@ -460,7 +463,7 @@ pub(crate) fn hpke_seal(
     let recipient = <K as Kem>::PublicKey::from_bytes(recipient_key)
         .map_err(|_| Error::Malformed("recipient key"))?;
     let sealed = match ikm {
-        Some(ikm) => hpke::single_shot_seal::<AesGcm256, HkdfSha256, K, _>(
+        Some(ikm) => hpke::single_shot_seal_with_rng::<AesGcm256, HkdfSha256, K>(
             &OpModeS::Base,
             &recipient,
             info,
@@ -468,13 +471,13 @@ pub(crate) fn hpke_seal(
             aad,
             &mut FixedIkm(ikm, 0),
         ),
-        None => hpke::single_shot_seal::<AesGcm256, HkdfSha256, K, _>(
+        None => hpke::single_shot_seal_with_rng::<AesGcm256, HkdfSha256, K>(
             &OpModeS::Base,
             &recipient,
             info,
             plaintext,
             aad,
-            &mut rand_core::OsRng,
+            &mut UnwrapErr(SysRng),
         ),
     };
     let (enc, ct) = sealed.map_err(|_| Error::Malformed("recipient key"))?;
