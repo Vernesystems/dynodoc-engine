@@ -99,7 +99,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 # Text segmentation (UAX #29 grapheme clusters, MIT OR Apache-2.0) for merge alignment,
 # and NFC normalization for path portability checks (already in the build graph).
-unicode-segmentation = "=1.13.3"
+unicode-segmentation = "=1.14.0"
 unicode-normalization = "0.1.25"
 
 # CLI
