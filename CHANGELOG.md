@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Dependencies - 2026-12-03
+
+- `hpke` 0.12.0 to 0.15.2 (#195, key grants migrated to `hpke` 0.15).
+- `thiserror` 2.0.18 to 2.0.21 (#194), `clap` 4.6.7 to 4.6.10 (#197), `regex` 1.13.1 to 1.13.2 (#196), `uuid` 1.28.0 to 1.29.3 (#193).
+
+## engine-v0.3.0 - 2026-12-02
+
+Tagged at `09157b1` (PRs #198, #200, #201; decision drafts 047, 048, 049; additive migration 0146).
+
 ### Terminal-client reads, `events:read` and the key-class re-check (decision 045) - 2026-12-02
 
 - `GET /projects/{id}/change-requests` and `/drafts` accept a `project:read` device session,
