@@ -55,7 +55,7 @@ serde_json = { workspace = true }
 uuid = { workspace = true }
 chrono = { workspace = true }
 thiserror = { workspace = true }
-similar = "=3.2.0"
+similar = "=3.3.0"
 # SHA-256 for the pure modules: pure Rust, so it also builds for wasm32 (ring needs a C
 # toolchain there). Already in the build graph through sqlx.
 sha2 = { workspace = true }
