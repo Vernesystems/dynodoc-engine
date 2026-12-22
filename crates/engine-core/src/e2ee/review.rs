@@ -7,9 +7,9 @@
 //! Without `local` (the WebAssembly build) the canonical envelope validation and signing
 //! bytes still build so browsers sign with Web Crypto.
 
+use super::{canonical, unhex, Error};
 #[cfg(feature = "local")]
 use super::{public_hex, sign, verify};
-use super::{canonical, unhex, Error};
 use crate::repository::valid_branch;
 use crate::shared_checkpoint::Address;
 #[cfg(feature = "local")]

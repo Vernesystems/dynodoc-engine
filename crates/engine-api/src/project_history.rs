@@ -1520,16 +1520,7 @@ async fn latest_reviews(
     db: &mut PgConnection,
     project: Uuid,
     target: &Target,
-) -> Result<
-    Vec<(
-        Uuid,
-        String,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-    )>,
-    ApiError,
-> {
+) -> Result<Vec<(Uuid, String, Option<String>, Option<String>, Option<String>)>, ApiError> {
     Ok(sqlx::query_as("select distinct on (reviewer) reviewer,decision,resolution_set,reviewer_key,signature from project_history_review where project_id=$1 and branch=$2 and candidate=$3 and expected_generation=$4 and expected_commit is not distinct from $5 order by reviewer,id desc limit 257")
         .bind(project).bind(&target.branch).bind(target.candidate.as_str()).bind(target.generation()).bind(target.previous()).fetch_all(db).await?)
 }
@@ -1537,6 +1528,7 @@ async fn latest_reviews(
 /// Verify that `(reviewer_key, signature)` is a valid Ed25519 signature over the canonical
 /// review envelope from a non-revoked human member key in `project_e2ee_log` (hard-rejecting
 /// agent identities and agent device keys).
+#[allow(clippy::too_many_arguments)]
 async fn verify_human_review_signature(
     db: &mut PgConnection,
     project: Uuid,
@@ -1672,14 +1664,7 @@ async fn advance(
                     continue;
                 };
                 if verify_human_review_signature(
-                    &mut tx,
-                    id,
-                    reviewer,
-                    &target,
-                    &decision,
-                    bound,
-                    rk,
-                    sig,
+                    &mut tx, id, reviewer, &target, &decision, bound, rk, sig,
                 )
                 .await
                 .is_err()
@@ -1952,7 +1937,8 @@ async fn review(
             sig,
         )
         .await?;
-    } else if let (Some(rk), Some(sig)) = (input.reviewer_key.as_deref(), input.signature.as_deref())
+    } else if let (Some(rk), Some(sig)) =
+        (input.reviewer_key.as_deref(), input.signature.as_deref())
     {
         // Optional signed approval on standard projects: still verify cryptographic validity.
         let envelope = engine_core::e2ee::review::ReviewEnvelope {
@@ -1981,7 +1967,11 @@ async fn review(
         tx.commit().await?;
         return Ok(Json(json!({"recorded":true,"unchanged":true})));
     }
-    if latest.len() >= 256 && !latest.iter().any(|(who, _, _, _, _)| *who == auth.identity_id) {
+    if latest.len() >= 256
+        && !latest
+            .iter()
+            .any(|(who, _, _, _, _)| *who == auth.identity_id)
+    {
         return Err(bad("At most 256 reviewers per candidate/base"));
     }
     let review_id: i64=sqlx::query_scalar("insert into project_history_review(project_id,candidate,branch,expected_generation,expected_commit,reviewer,decision,resolution_set,reviewer_key,signature,sealed_note) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) returning id")

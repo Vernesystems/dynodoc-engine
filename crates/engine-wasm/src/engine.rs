@@ -434,9 +434,7 @@ pub fn chain_hash_v2(
 /// private-project approval or change request.
 pub fn review_signing_message(envelope: &str) -> Result<String, Error> {
     let envelope: e2ee::review::ReviewEnvelope = parse(envelope)?;
-    Ok(hashing::hex(
-        &envelope.signing_message().map_err(engine)?,
-    ))
+    Ok(hashing::hex(&envelope.signing_message().map_err(engine)?))
 }
 
 #[cfg(test)]
@@ -464,7 +462,8 @@ mod zk_delta_wasm_tests {
             e2ee::seal::FLAG_DEFLATE | e2ee::seal::FLAG_ZSTD_DELTA,
         );
         let delta_addr = e2ee::seal::address(&delta_blob).unwrap();
-        let meta_blob = synthetic_sealed_blob(e2ee::seal::Kind::Meta as u8, e2ee::seal::FLAG_DEFLATE);
+        let meta_blob =
+            synthetic_sealed_blob(e2ee::seal::Kind::Meta as u8, e2ee::seal::FLAG_DEFLATE);
 
         let inspected: Value = serde_json::from_str(
             &validate_sealed_object(delta_addr.as_str(), &STANDARD.encode(&delta_blob)).unwrap(),

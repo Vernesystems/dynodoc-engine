@@ -39,11 +39,10 @@ pub async fn notify(
     // no document titles, filenames, or text snippets are stored or leaked in notifications.
     let payload = if let Some(doc_id) = document {
         if crate::e2ee::sealed_document(db, doc_id).await? {
-            let project_id: Option<Uuid> =
-                sqlx::query_scalar("select document_project($1)")
-                    .bind(doc_id)
-                    .fetch_one(&mut *db)
-                    .await?;
+            let project_id: Option<Uuid> = sqlx::query_scalar("select document_project($1)")
+                .bind(doc_id)
+                .fetch_one(&mut *db)
+                .await?;
             json!({ "private": true, "project_id": project_id })
         } else {
             payload

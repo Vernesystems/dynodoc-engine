@@ -1236,7 +1236,7 @@ impl LocalRepository {
     }
 
     /// Pin a local original base file and mark its local object addresses as `local_only`
-    /// so they are never returned by remote transfer [`inventory`]. Lazily upgrades the
+    /// so they are never returned by remote transfer [`Self::inventory`]. Lazily upgrades the
     /// local SQLite repository to schema 5 (`ZK_SCHEMA_VERSION`).
     pub async fn pin_local_base(
         &self,
@@ -1300,7 +1300,10 @@ impl LocalRepository {
     }
 
     /// Retrieve the local base pin for `document`, if any.
-    pub async fn get_local_base(&self, document: DocumentId) -> Result<Option<LocalBasePin>, Error> {
+    pub async fn get_local_base(
+        &self,
+        document: DocumentId,
+    ) -> Result<Option<LocalBasePin>, Error> {
         let version: i64 = sqlx::query_scalar("select version from local_meta where singleton=1")
             .fetch_one(&self.pool)
             .await?;
@@ -2170,8 +2173,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn local_base_pin_excludes_original_base_objects_from_remote_inventory_and_stores_zk_delta()
-    {
+    async fn local_base_pin_excludes_original_base_objects_from_remote_inventory_and_stores_zk_delta(
+    ) {
         use crate::e2ee::{
             commit::{self, ZkDelta, ZkFileEntry},
             delta,
@@ -2229,7 +2232,10 @@ mod tests {
         assert!(pin.local_only);
         assert_eq!(repo.get_local_base(doc).await.unwrap(), Some(pin.clone()));
         assert_eq!(repo.list_local_bases().await.unwrap(), vec![pin]);
-        assert!(repo.is_local_only_object(doc, &base_root_obj).await.unwrap());
+        assert!(repo
+            .is_local_only_object(doc, &base_root_obj)
+            .await
+            .unwrap());
         assert!(
             repo.inventory(None, 256).await.unwrap().is_empty(),
             "local-only base objects must never appear in remote transfer inventory"
@@ -2329,7 +2335,9 @@ mod tests {
 
         // Reopen schema-5 repo read-only and verify pins & inventory stay intact.
         repo.close().await;
-        let ro = LocalRepository::open_read_only(&file, project).await.unwrap();
+        let ro = LocalRepository::open_read_only(&file, project)
+            .await
+            .unwrap();
         assert_eq!(ro.list_local_bases().await.unwrap().len(), 1);
         assert_eq!(
             ro.inventory(None, 256).await.unwrap(),

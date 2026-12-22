@@ -76,7 +76,10 @@ struct Message {
 }
 
 /// Produce opaque, plain-English email content naming only the project ID (zero titles or snippets).
-pub(crate) fn opaque_private_mail(kind: &str, project_id: Option<Uuid>) -> (String, String, String) {
+pub(crate) fn opaque_private_mail(
+    kind: &str,
+    project_id: Option<Uuid>,
+) -> (String, String, String) {
     let label = match kind {
         "invitation" => "New private project invitation in Dynodoc",
         "approval" => "Private review activity in Dynodoc",
@@ -260,7 +263,9 @@ mod tests {
         let (subj, text, html) = opaque_private_mail("approval", Some(project));
         assert!(text.contains(&project.to_string()));
         assert!(html.contains(&project.to_string()));
-        for jargon in ["zk_delta", "DYNOSEAL", "Merkle", "ULID", "HPKE", "TreeKEM", "epoch"] {
+        for jargon in [
+            "zk_delta", "DYNOSEAL", "Merkle", "ULID", "HPKE", "TreeKEM", "epoch",
+        ] {
             assert!(!subj.contains(jargon));
             assert!(!text.contains(jargon));
             assert!(!html.contains(jargon));

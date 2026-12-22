@@ -514,9 +514,14 @@ async fn stage(
                 }
             }
             crate::e2ee::CommitKind::SealedV4 => {
-                engine_core::e2ee::state::traverse(&mut store, file.document, &file.state, 1_000_000)
-                    .await
-                    .map_err(content_error)?;
+                engine_core::e2ee::state::traverse(
+                    &mut store,
+                    file.document,
+                    &file.state,
+                    1_000_000,
+                )
+                .await
+                .map_err(content_error)?;
             }
             crate::e2ee::CommitKind::Plaintext => {
                 typed::read_state(

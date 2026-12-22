@@ -602,9 +602,18 @@ mod compression_tests {
         assert!(hdr.is_deflated());
         assert!(hdr.is_delta_encoded());
         let ct_len = compressed.len() - body_at - TAG_LEN;
-        assert!(BUCKETS.contains(&ct_len), "ct_len={ct_len} must be bucketed");
-        assert!(compressed.len() < 512, "compressed payload should shrink dramatically");
-        assert_eq!(open(&doc, key_id, &cid, &ctx, &compressed).unwrap(), payload);
+        assert!(
+            BUCKETS.contains(&ct_len),
+            "ct_len={ct_len} must be bucketed"
+        );
+        assert!(
+            compressed.len() < 512,
+            "compressed payload should shrink dramatically"
+        );
+        assert_eq!(
+            open(&doc, key_id, &cid, &ctx, &compressed).unwrap(),
+            payload
+        );
 
         // Policy `allow_compression = false` forces uncompressed bucket-padded output
         // even when `compress = true`.
@@ -627,7 +636,10 @@ mod compression_tests {
         let ct_len2 = uncompressed.len() - body_at2 - TAG_LEN;
         assert!(BUCKETS.contains(&ct_len2));
         assert!(uncompressed.len() > compressed.len());
-        assert_eq!(open(&doc, key_id, &cid, &ctx, &uncompressed).unwrap(), payload);
+        assert_eq!(
+            open(&doc, key_id, &cid, &ctx, &uncompressed).unwrap(),
+            payload
+        );
     }
 
     #[test]

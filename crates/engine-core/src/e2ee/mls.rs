@@ -13,6 +13,7 @@
 //! Without `local` (the WebAssembly build) the keyless wire structures (`KeyPackage`,
 //! `MlsCommit`, `MlsWelcome`) and structural shape checks still compile cleanly.
 
+use super::{canonical, sha256, unhex, Error};
 #[cfg(feature = "local")]
 use super::{
     grant::{hpke_open, hpke_seal, DeviceKey},
@@ -20,7 +21,6 @@ use super::{
     keys::{self, Key},
     public_hex, random, sign, state, verify,
 };
-use super::{canonical, sha256, unhex, Error};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 #[cfg(feature = "local")]
 use ring::signature::Ed25519KeyPair;
@@ -302,9 +302,16 @@ impl KeyPackage {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Proposal {
-    Add { key_package: KeyPackage },
-    Remove { leaf_index: usize },
-    Update { leaf_index: usize, encryption_key: String },
+    Add {
+        key_package: KeyPackage,
+    },
+    Remove {
+        leaf_index: usize,
+    },
+    Update {
+        leaf_index: usize,
+        encryption_key: String,
+    },
 }
 
 /// One node along the committer's direct path: its new X25519 public key and one HPKE
@@ -603,11 +610,19 @@ fn resolution(
             _ => Vec::new(),
         };
     }
-    if matches!(tree.get(x).and_then(|n| n.as_ref()), Some(TreeNode::Parent { .. })) {
+    if matches!(
+        tree.get(x).and_then(|n| n.as_ref()),
+        Some(TreeNode::Parent { .. })
+    ) {
         return vec![x];
     }
     let mut res = resolution(tree, n_leaves, left(x), excluded_leaves);
-    res.extend(resolution(tree, n_leaves, right(x, n_leaves), excluded_leaves));
+    res.extend(resolution(
+        tree,
+        n_leaves,
+        right(x, n_leaves),
+        excluded_leaves,
+    ));
     res
 }
 
@@ -784,8 +799,8 @@ impl MlsGroup {
                 Proposal::Add { key_package } => {
                     key_package.verify()?;
                     // Place into first blank leaf slot, or append a new leaf.
-                    let slot = (0..*n_leaves)
-                        .find(|&i| tree.get(2 * i).is_none_or(Option::is_none));
+                    let slot =
+                        (0..*n_leaves).find(|&i| tree.get(2 * i).is_none_or(Option::is_none));
                     let leaf_idx = match slot {
                         Some(i) => i,
                         None => {
@@ -935,10 +950,12 @@ impl MlsGroup {
             &[JOINER_SECRET_INFO, &ctx],
         )?;
         let epoch_secret = hkdf_32(&joiner_secret, &[], &[EPOCH_SECRET_INFO, &ctx])?;
-        let next_init_secret = Key::from_bytes(hkdf_32(&epoch_secret, &[], &[INIT_SECRET_INFO, &ctx])?);
+        let next_init_secret =
+            Key::from_bytes(hkdf_32(&epoch_secret, &[], &[INIT_SECRET_INFO, &ctx])?);
         let conf_key = hkdf_32(&epoch_secret, &[], &[CONFIRMATION_KEY_INFO, &ctx])?;
         let conf_tag = confirmation_tag(&conf_key, &ctx);
-        let next_epoch_root = Key::from_bytes(hkdf_32(&epoch_secret, &[], &[EXPORTER_ROOT_INFO, &ctx])?);
+        let next_epoch_root =
+            Key::from_bytes(hkdf_32(&epoch_secret, &[], &[EXPORTER_ROOT_INFO, &ctx])?);
 
         let mut commit = MlsCommit {
             version: MLS_VERSION,
@@ -1068,7 +1085,10 @@ impl MlsGroup {
             _ => return Err(Error::Refused("welcome tree does not match member leaf")),
         }
         let mut path_keys = BTreeMap::new();
-        path_keys.insert(my_node, DeviceKey::from_secret(&bundle.leaf_private.secret()?)?);
+        path_keys.insert(
+            my_node,
+            DeviceKey::from_secret(&bundle.leaf_private.secret()?)?,
+        );
 
         Ok(Self {
             project: welcome.project,
@@ -1179,13 +1199,11 @@ impl MlsGroup {
         // Drop any previously held ancestor key that was blanked by a Remove/Update proposal.
         let mut updated_keys = BTreeMap::new();
         for (k, v) in &self.path_keys {
-            if !dpath[lca_pos..].contains(k)
-                && next_tree.get(*k).is_some_and(Option::is_some)
-            {
+            if !dpath[lca_pos..].contains(k) && next_tree.get(*k).is_some_and(Option::is_some) {
                 updated_keys.insert(*k, DeviceKey::from_secret(&v.secret()?)?);
             }
         }
-        for step in lca_pos..dpath.len() {
+        for (step, &node_idx) in dpath.iter().enumerate().skip(lca_pos) {
             if step > lca_pos {
                 path_secret = step_path_secret(&path_secret)?;
             }
@@ -1194,7 +1212,7 @@ impl MlsGroup {
             if &priv_k.public_hex() != expected_pub {
                 return Err(Error::Authentication);
             }
-            updated_keys.insert(dpath[step], priv_k);
+            updated_keys.insert(node_idx, priv_k);
         }
 
         let commit_secret = hkdf_32(&path_secret, &[], &[COMMIT_SECRET_INFO])?;
@@ -1204,13 +1222,15 @@ impl MlsGroup {
             &[JOINER_SECRET_INFO, &ctx],
         )?;
         let epoch_secret = hkdf_32(&joiner_secret, &[], &[EPOCH_SECRET_INFO, &ctx])?;
-        let next_init_secret = Key::from_bytes(hkdf_32(&epoch_secret, &[], &[INIT_SECRET_INFO, &ctx])?);
+        let next_init_secret =
+            Key::from_bytes(hkdf_32(&epoch_secret, &[], &[INIT_SECRET_INFO, &ctx])?);
         let conf_key = hkdf_32(&epoch_secret, &[], &[CONFIRMATION_KEY_INFO, &ctx])?;
         let expected_tag = hex(&confirmation_tag(&conf_key, &ctx));
         if expected_tag != commit.confirmation_tag {
             return Err(Error::Authentication);
         }
-        let next_epoch_root = Key::from_bytes(hkdf_32(&epoch_secret, &[], &[EXPORTER_ROOT_INFO, &ctx])?);
+        let next_epoch_root =
+            Key::from_bytes(hkdf_32(&epoch_secret, &[], &[EXPORTER_ROOT_INFO, &ctx])?);
         let commit_hash = commit.hash()?;
 
         self.epoch = commit.epoch;
@@ -1330,11 +1350,13 @@ mod tests {
         //    update commit takes EXACTLY log2(128) = 7 HPKE ciphertexts across 128 members!
         let mut cur_ts = 1_791_000_003_000i64;
         for &updater in &[64usize, 32, 16, 8, 4, 2] {
-            let (c, _) = members[updater].commit(vec![], &signers[updater], cur_ts).unwrap();
+            let (c, _) = members[updater]
+                .commit(vec![], &signers[updater], cur_ts)
+                .unwrap();
             cur_ts += 1000;
-            for i in 0..128 {
+            for (i, member) in members.iter_mut().enumerate() {
                 if i != updater {
-                    members[i].apply_commit(&c).unwrap();
+                    member.apply_commit(&c).unwrap();
                 }
             }
         }
@@ -1363,9 +1385,9 @@ mod tests {
         //    healing commit or derive the healed epoch secret!
         let (heal_commit, _) = members[5].commit(vec![], &signers[5], cur_ts).unwrap();
         cur_ts += 1000;
-        for i in 0..128 {
+        for (i, member) in members.iter_mut().enumerate() {
             if i != 5 {
-                members[i].apply_commit(&heal_commit).unwrap();
+                member.apply_commit(&heal_commit).unwrap();
             }
         }
         assert!(
@@ -1386,12 +1408,10 @@ mod tests {
             total_cts, 7,
             "128-member steady-state TreeKEM update must send exactly log2(128)=7 HPKE ciphertexts, got {total_cts}"
         );
-        for i in 1..128 {
-            members[i].apply_commit(&steady_commit).unwrap();
-            assert_eq!(
-                members[i].epoch_root().as_bytes(),
-                members[0].epoch_root().as_bytes()
-            );
+        let expected_root = *members[0].epoch_root().as_bytes();
+        for member in members.iter_mut().skip(1) {
+            member.apply_commit(&steady_commit).unwrap();
+            assert_eq!(member.epoch_root().as_bytes(), &expected_root);
         }
 
         // 5. Member removal proof: remove member 5 -> active members derive next EpochKeys,
@@ -1399,7 +1419,11 @@ mod tests {
         //    apply the removal commit or derive the next epoch's keys!
         let pre_remove_root = members[0].epoch_root();
         let (remove_commit, _) = members[0]
-            .commit(vec![Proposal::Remove { leaf_index: 5 }], &signers[0], cur_ts)
+            .commit(
+                vec![Proposal::Remove { leaf_index: 5 }],
+                &signers[0],
+                cur_ts,
+            )
             .unwrap();
         let removal_epoch = remove_commit.epoch;
         let remove_cts: usize = remove_commit
@@ -1433,8 +1457,13 @@ mod tests {
             &removal_epoch.to_be_bytes(),
             &next_tree_hash,
         ]);
-        let ctx_removed =
-            group_context_bytes(project, group_id, removal_epoch, &next_tree_hash, &next_transcript);
+        let ctx_removed = group_context_bytes(
+            project,
+            group_id,
+            removal_epoch,
+            &next_tree_hash,
+            &next_transcript,
+        );
         for node in &remove_commit.update_path.nodes {
             for (_, ct_b64) in &node.encrypted_path_secrets {
                 let ct = STANDARD.decode(ct_b64).unwrap();
@@ -1448,15 +1477,13 @@ mod tests {
         }
 
         // Every remaining active member (0..5 and 6..128) converges to identical EpochKeys!
-        for i in 1..128 {
+        let removed_expected_root = *members[0].epoch_root().as_bytes();
+        for (i, member) in members.iter_mut().enumerate().skip(1) {
             if i == 5 {
                 continue;
             }
-            members[i].apply_commit(&remove_commit).unwrap();
-            assert_eq!(
-                members[i].epoch_root().as_bytes(),
-                members[0].epoch_root().as_bytes()
-            );
+            member.apply_commit(&remove_commit).unwrap();
+            assert_eq!(member.epoch_root().as_bytes(), &removed_expected_root);
         }
 
         // Seal a DYNOSEAL delta object under new EpochKeys: member 127 opens it, member 5 fails!
@@ -1486,15 +1513,13 @@ mod tests {
             seal::open(&ek127.doc, ek127.key_id, &ek127.cid, &seal_ctx, &sealed).unwrap(),
             payload
         );
-        assert!(
-            seal::open(
-                &ek5_stale.doc,
-                ek5_stale.key_id,
-                &ek5_stale.cid,
-                &seal_ctx,
-                &sealed
-            )
-            .is_err()
-        );
+        assert!(seal::open(
+            &ek5_stale.doc,
+            ek5_stale.key_id,
+            &ek5_stale.cid,
+            &seal_ctx,
+            &sealed
+        )
+        .is_err());
     }
 }

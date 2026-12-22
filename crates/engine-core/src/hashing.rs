@@ -238,11 +238,20 @@ mod tests {
         let prev = [0x22; 32];
         let base = chain_hash_v2(&doc, &commit, 1, 1, &content, &prev);
         assert_ne!(base, chain_hash(&content, &prev));
-        assert_ne!(base, chain_hash_v2(&Uuid::from_u128(2), &commit, 1, 1, &content, &prev));
-        assert_ne!(base, chain_hash_v2(&doc, &"bb".repeat(32), 1, 1, &content, &prev));
+        assert_ne!(
+            base,
+            chain_hash_v2(&Uuid::from_u128(2), &commit, 1, 1, &content, &prev)
+        );
+        assert_ne!(
+            base,
+            chain_hash_v2(&doc, &"bb".repeat(32), 1, 1, &content, &prev)
+        );
         assert_ne!(base, chain_hash_v2(&doc, &commit, 2, 1, &content, &prev));
         assert_ne!(base, chain_hash_v2(&doc, &commit, 1, 2, &content, &prev));
         assert_ne!(base, chain_hash_v2(&doc, &commit, 1, 1, &[0x12; 32], &prev));
-        assert_ne!(base, chain_hash_v2(&doc, &commit, 1, 1, &content, &[0x23; 32]));
+        assert_ne!(
+            base,
+            chain_hash_v2(&doc, &commit, 1, 1, &content, &[0x23; 32])
+        );
     }
 }

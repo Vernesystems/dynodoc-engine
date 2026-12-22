@@ -1622,7 +1622,9 @@ async fn mls_key_package_publish(
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     let kp = &input.key_package;
     if kp.project != id || kp.identity != auth.identity_id {
-        return Err(bad("This key package does not match your account or project."));
+        return Err(bad(
+            "This key package does not match your account or project.",
+        ));
     }
     kp.verify().map_err(refused)?;
     let pkg_hash = hex::encode(kp.hash().map_err(refused)?);
@@ -1690,7 +1692,8 @@ async fn mls_key_package_list(
     let limit = q.limit.unwrap_or(100).clamp(1, PAGE);
     let mut db = s.pool.acquire().await?;
     projects::require(&mut db, id, auth.identity_id).await?;
-    let rows: Vec<(Uuid, Uuid, String, Vec<u8>, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(
+    type MlsKeyPackageRow = (Uuid, Uuid, String, Vec<u8>, chrono::DateTime<chrono::Utc>);
+    let rows: Vec<MlsKeyPackageRow> = sqlx::query_as(
         "select id,identity_id,package_hash,body,created_at from project_mls_key_package \
          where project_id=$1 and consumed_at is null and ($2::uuid is null or identity_id=$2) \
          order by created_at asc, id asc limit $3",
@@ -1755,7 +1758,9 @@ async fn mls_commit_append(
             || w.epoch != commit.epoch
             || w.sender_key != commit.signer_key
         {
-            return Err(bad("Member invitation does not match this group key update."));
+            return Err(bad(
+                "Member invitation does not match this group key update.",
+            ));
         }
     }
 
@@ -1853,7 +1858,9 @@ async fn mls_commit_append(
     tx.commit().await?;
     Ok((
         StatusCode::CREATED,
-        Json(json!({"epoch": commit.epoch, "commit_hash": commit_hash, "welcomes": input.welcomes.len()})),
+        Json(
+            json!({"epoch": commit.epoch, "commit_hash": commit_hash, "welcomes": input.welcomes.len()}),
+        ),
     ))
 }
 
@@ -1914,7 +1921,8 @@ async fn mls_welcome_list(
     let limit = q.limit.unwrap_or(64).clamp(1, PAGE);
     let mut db = s.pool.acquire().await?;
     projects::require(&mut db, id, auth.identity_id).await?;
-    let rows: Vec<(Uuid, i64, String, Vec<u8>, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(
+    type MlsWelcomeRow = (Uuid, i64, String, Vec<u8>, chrono::DateTime<chrono::Utc>);
+    let rows: Vec<MlsWelcomeRow> = sqlx::query_as(
         "select id,epoch,recipient_key,body,created_at from project_mls_welcome \
          where project_id=$1 and recipient_identity=$2 \
            and ($3::text is null or recipient_key=$3) \
@@ -1951,7 +1959,8 @@ async fn document_status(
 ) -> Result<Json<Value>, ApiError> {
     let mut db = s.pool.acquire().await?;
     crate::access::require_member(&mut db, id, auth.identity_id).await?;
-    let row: Option<(String, bool, Option<Uuid>, Option<String>, Option<String>)> = sqlx::query_as(
+    type DocumentStatusRow = (String, bool, Option<Uuid>, Option<String>, Option<String>);
+    let row: Option<DocumentStatusRow> = sqlx::query_as(
         "select d.encryption, exists(select 1 from document_storage ds where ds.document_id=d.id and ds.block_hash_key='keyed'), document_project(d.id), (select p.encryption_mode from project_settings p where p.space_id=document_project(d.id)), (select p.retention_mode from project_settings p where p.space_id=document_project(d.id)) from document d where d.id=$1 and d.deleted_at is null",
     )
     .bind(id)
@@ -2010,10 +2019,7 @@ pub struct E2eeApi;
 pub(crate) enum CommitKind {
     Plaintext,
     SealedV4,
-    ZkDeltaV5 {
-        epoch: u32,
-        allow_compression: bool,
-    },
+    ZkDeltaV5 { epoch: u32, allow_compression: bool },
 }
 
 /// The mode rules of a staged or published commit (protocol 4.3, 4.7 and v5 delta-only).
@@ -2252,7 +2258,11 @@ mod guard_tests {
             (Method::GET, "", Some("server_diff")),
             (Method::GET, "/", Some("server_diff")),
             (Method::GET, "/events", Some("server_diff")),
-            (Method::GET, "/node/01JABCDEFGHJKMNPQRSTVWXYZ0", Some("server_diff")),
+            (
+                Method::GET,
+                "/node/01JABCDEFGHJKMNPQRSTVWXYZ0",
+                Some("server_diff"),
+            ),
             (Method::GET, "/checkpoints/5/nodes", Some("server_diff")),
             (Method::GET, "/snapshot/abc", Some("server_diff")),
             (Method::POST, "/uploads", Some("import")),
@@ -2269,7 +2279,11 @@ mod guard_tests {
             (Method::GET, "/versions", Some("server_restore")),
             (Method::POST, "/drafts", Some("drafts_autosave")),
             (Method::POST, "/drafts/1/sync", Some("server_merge")),
-            (Method::GET, "/change-requests", Some("server_review_rendering")),
+            (
+                Method::GET,
+                "/change-requests",
+                Some("server_review_rendering"),
+            ),
             (Method::GET, "/copies", Some("similarity")),
             // Legitimate non-content / sealed routes stay open:
             (Method::GET, "/e2ee", None),
@@ -2284,7 +2298,11 @@ mod guard_tests {
             (Method::GET, "/verify", None),
             (Method::GET, "/merkle-proof/1", None),
         ] {
-            assert_eq!(feature_for(false, &method, rest), expected, "{method} {rest}");
+            assert_eq!(
+                feature_for(false, &method, rest),
+                expected,
+                "{method} {rest}"
+            );
         }
         // Connector routes preserve e2ee, storage, relay, manifest; guard everything else.
         for allowed in ["/e2ee/grants", "/storage", "/relay", "/manifest"] {
@@ -2303,7 +2321,10 @@ mod guard_tests {
     #[test]
     fn plaintext_project_routes_are_guarded_without_blocking_e2ee_or_history() {
         assert_eq!(project_feature_for("/issues"), Some("project_issues"));
-        assert_eq!(project_feature_for("/issues/1/comments"), Some("project_issues"));
+        assert_eq!(
+            project_feature_for("/issues/1/comments"),
+            Some("project_issues")
+        );
         assert_eq!(project_feature_for("/labels"), Some("project_issues"));
         assert_eq!(project_feature_for("/agent/sessions"), Some("agent_reads"));
         assert_eq!(

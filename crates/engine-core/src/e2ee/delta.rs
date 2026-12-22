@@ -53,7 +53,10 @@ pub fn hmac_sha256(key: &[u8; 32], parts: &[&[u8]]) -> [u8; 32] {
 ///   `HMAC-SHA-256(K_ledger_block, 0x02 || canonical_json({comments, suggestions, removed_choices}))`
 /// - Inner node: `HMAC-SHA-256(K_ledger_block, 0x01 || left || right)` (odd level padded with 32 zero bytes)
 /// - Empty document: `HMAC-SHA-256(K_ledger_block, MANIFEST_EMPTY_DOMAIN)`
-pub fn manifest_root(ledger_block_key: &[u8; 32], state: &DocumentState) -> Result<[u8; 32], Error> {
+pub fn manifest_root(
+    ledger_block_key: &[u8; 32],
+    state: &DocumentState,
+) -> Result<[u8; 32], Error> {
     let has_meta = !state.comments.is_empty()
         || !state.suggestions.is_empty()
         || !state.removed_choices.is_empty();
@@ -178,10 +181,10 @@ pub fn diff(
             }),
             Some(base_node) if base_node == next_node => {}
             Some(base_node) => {
-                let parent_id =
-                    (base_node.parent_id != next_node.parent_id).then(|| next_node.parent_id.clone());
-                let node_type =
-                    (base_node.node_type != next_node.node_type).then(|| next_node.node_type.clone());
+                let parent_id = (base_node.parent_id != next_node.parent_id)
+                    .then(|| next_node.parent_id.clone());
+                let node_type = (base_node.node_type != next_node.node_type)
+                    .then(|| next_node.node_type.clone());
                 let pos = (base_node.pos != next_node.pos).then(|| next_node.pos.clone());
                 let var_name =
                     (base_node.var_name != next_node.var_name).then(|| next_node.var_name.clone());
@@ -377,7 +380,8 @@ pub fn seal_delta(
         epoch,
         revision,
     };
-    let bytes = super::seal::seal_with_options(doc_key, key_id, cid_key, &ctx, &[], &value, options)?;
+    let bytes =
+        super::seal::seal_with_options(doc_key, key_id, cid_key, &ctx, &[], &value, options)?;
     let addr = super::seal::address(&bytes)?;
     Ok((addr, bytes))
 }
@@ -588,14 +592,23 @@ mod tests {
             base.nodes.insert(n.id.clone(), n);
         }
         let base_serialized_len = serde_json::to_vec(&base).unwrap().len();
-        assert!(base_serialized_len > 4_800_000, "base size={base_serialized_len}");
+        assert!(
+            base_serialized_len > 4_800_000,
+            "base size={base_serialized_len}"
+        );
 
         // Make a 3-sentence edit across 3 paragraphs.
         let mut edited = base.clone();
         for (idx, text) in [
             (17, "SUPER-SECRET-SENTENCE-ONE revised valuation $42M."),
-            (211, "SUPER-SECRET-SENTENCE-TWO board ratification date updated."),
-            (489, "SUPER-SECRET-SENTENCE-THREE closing conditions satisfied."),
+            (
+                211,
+                "SUPER-SECRET-SENTENCE-TWO board ratification date updated.",
+            ),
+            (
+                489,
+                "SUPER-SECRET-SENTENCE-THREE closing conditions satisfied.",
+            ),
         ] {
             let id = NodeId(format!("01J000000000000000000{:05}", idx));
             edited.nodes.get_mut(&id).unwrap().current_fields =
@@ -633,8 +646,17 @@ mod tests {
         assert!(!wire_lossy.contains("Confidential"));
 
         // Recipient opens and applies onto their local 5 MB base.
-        let opened = open_delta(&doc_key, key_id, &cid_key, project, document, 1, 1, &sealed_bytes)
-            .unwrap();
+        let opened = open_delta(
+            &doc_key,
+            key_id,
+            &cid_key,
+            project,
+            document,
+            1,
+            1,
+            &sealed_bytes,
+        )
+        .unwrap();
         let reconstructed = apply(ledger_key.as_bytes(), &base, &opened).unwrap();
         assert_eq!(reconstructed, edited);
     }
