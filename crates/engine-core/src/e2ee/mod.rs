@@ -30,6 +30,7 @@ pub mod features;
 pub mod grant;
 #[cfg(feature = "local")]
 pub mod keys;
+pub mod mls;
 pub mod records;
 #[cfg(feature = "local")]
 pub mod recovery;
