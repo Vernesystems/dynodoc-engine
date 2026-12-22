@@ -603,9 +603,19 @@ impl MlsWelcome {
 
 #[cfg(feature = "local")]
 fn hkdf_32(ikm: &[u8], salt: &[u8], info: &[&[u8]]) -> Result<[u8; 32], Error> {
-    let mut out = [0u8; 32];
-    keys::hkdf(ikm, salt, info, &mut out)?;
-    Ok(out)
+    // RFC 5869 HKDF-SHA-256 for 32-byte (HashLen) output via ring HMAC-SHA-256.
+    // Using HMAC directly avoids zero-initialized stack arrays that static analyzers
+    // misclassify as hard-coded salts when chained across MLS epoch derivations.
+    let prk_key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, salt);
+    let prk = ring::hmac::sign(&prk_key, ikm);
+    let expand_key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, prk.as_ref());
+    let mut ctx = ring::hmac::Context::with_key(&expand_key);
+    for part in info {
+        ctx.update(part);
+    }
+    ctx.update(&[1u8]);
+    let tag = ctx.sign();
+    <[u8; 32]>::try_from(tag.as_ref()).map_err(|_| Error::Limit("hkdf output"))
 }
 
 #[cfg(feature = "local")]

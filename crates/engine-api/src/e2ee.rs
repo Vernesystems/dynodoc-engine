@@ -1908,7 +1908,7 @@ async fn mls_commit_append(
     }
 
     let commit_body = serde_json::to_vec(commit).map_err(|e| ApiError::Internal(e.to_string()))?;
-    let mut welcome_bodies = Vec::with_capacity(input.welcomes.len());
+    let mut welcome_bodies = Vec::new();
     let mut adding_bytes = commit_body.len();
     for w in &input.welcomes {
         let w_body = serde_json::to_vec(w).map_err(|e| ApiError::Internal(e.to_string()))?;

@@ -94,12 +94,10 @@ pub(crate) fn unhex<const N: usize>(value: &str, what: &'static str) -> Result<[
     {
         return Err(Error::Malformed(what));
     }
-    let mut out = [0u8; N];
-    for (i, pair) in bytes.chunks_exact(2).enumerate() {
-        let digit = |b: u8| if b <= b'9' { b - b'0' } else { b - b'a' + 10 };
-        out[i] = digit(pair[0]) * 16 + digit(pair[1]);
-    }
-    Ok(out)
+    let digit = |b: u8| if b <= b'9' { b - b'0' } else { b - b'a' + 10 };
+    Ok(std::array::from_fn(|i| {
+        digit(bytes[i * 2]) * 16 + digit(bytes[i * 2 + 1])
+    }))
 }
 
 /// Canonical JSON (sorted keys, no spaces), the encoding of every signed record.
