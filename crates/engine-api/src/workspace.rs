@@ -1236,6 +1236,9 @@ async fn search(
         "select jsonb_build_object('document_id',d.id,'title',d.title,'node_id',n.id,'text',left(n.current_fields::text,4000))
          from document d left join node n on n.document_id=d.id and not n.deleted
          where effective_document_role(d.id,$1) is not null and d.status<>'archived' and d.deleted_at is null
+           and d.encryption='none'
+           and not exists(select 1 from document_storage ds where ds.document_id=d.id and ds.block_hash_key='keyed')
+           and not exists(select 1 from project_settings ps where ps.space_id=document_project(d.id) and ps.encryption_mode<>'none')
            and ($3::uuid is null or (document_project(d.id)=$3 and inherited_space_role($3,$1) is not null))
            and (strpos(lower(d.title),lower($2))>0 or strpos(lower(n.current_fields::text),lower($2))>0)
          order by d.updated_at desc,d.id,n.pos,n.id limit 51 offset $4"

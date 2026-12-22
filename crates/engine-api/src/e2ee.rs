@@ -60,6 +60,7 @@ pub fn router() -> Router<AppState> {
         )
         .route("/projects/{id}/e2ee/documents", post(document_create))
         .route("/projects/{id}/e2ee/complete", post(complete))
+        .route("/documents/{id}/e2ee", get(document_status))
         .route(
             "/documents/{id}/e2ee/legacy-erasure",
             post(legacy_erasure_request),
@@ -97,16 +98,26 @@ fn refused(error: engine_core::e2ee::Error) -> ApiError {
 /// `422 encrypted_project` for a feature that needs plaintext on the service.
 pub(crate) fn encrypted_project(feature: &str) -> ApiError {
     let row = features::feature(feature);
+    let alternative = row
+        .map(|r| r.alternative)
+        .filter(|a| !a.is_empty())
+        .unwrap_or(match feature {
+            "import" => "client_sealed_import",
+            "download_export" => "client_sealed_export",
+            "comments" => "client_sealed_comments",
+            "project_issues" => "client_sealed_issues",
+            _ => "client_e2ee",
+        });
     coded(
         StatusCode::UNPROCESSABLE_ENTITY,
         "encrypted_project",
         "This file is in an encrypted project (pre-release, not independently reviewed): the service holds only ciphertext and cannot do this. Use the named alternative on your device.",
-        json!({"feature": feature, "alternative": row.map_or("", |r| r.alternative), "phase": row.map_or("", |r| r.phase)}),
+        json!({"feature": feature, "alternative": alternative, "phase": row.map_or("", |r| r.phase)}),
     )
 }
 
 /// Refuse `feature` for a document whose content the service cannot read: a sealed document,
-/// or a ledger document with keyed block hashes.
+/// a ledger document with keyed block hashes, or a document in an encrypted project.
 pub(crate) async fn refuse_sealed(
     db: &mut PgConnection,
     document: Uuid,
@@ -118,14 +129,38 @@ pub(crate) async fn refuse_sealed(
     Ok(())
 }
 
+/// Refuse `feature` for an encrypted project (plaintext project-level features like issues,
+/// agent sessions, and agent memory).
+pub(crate) async fn refuse_sealed_project(
+    db: &mut PgConnection,
+    project: Uuid,
+    feature: &str,
+) -> Result<(), ApiError> {
+    if sealed_project(db, project).await? {
+        return Err(encrypted_project(feature));
+    }
+    Ok(())
+}
+
+pub(crate) async fn sealed_project(db: &mut PgConnection, project: Uuid) -> Result<bool, ApiError> {
+    Ok(sqlx::query_scalar(
+        "select exists(select 1 from project_settings p where p.space_id=$1 and p.encryption_mode<>'none')",
+    )
+    .bind(project)
+    .fetch_one(db)
+    .await?)
+}
+
 pub(crate) async fn sealed_document(
     db: &mut PgConnection,
     document: Uuid,
 ) -> Result<bool, ApiError> {
-    Ok(sqlx::query_scalar("select exists(select 1 from document d where d.id=$1 and (d.encryption='sealed' or exists(select 1 from document_storage s where s.document_id=d.id and s.block_hash_key='keyed')))")
-        .bind(document)
-        .fetch_one(db)
-        .await?)
+    Ok(sqlx::query_scalar(
+        "select exists(select 1 from document d where d.id=$1 and (d.encryption='sealed' or exists(select 1 from document_storage s where s.document_id=d.id and s.block_hash_key='keyed') or exists(select 1 from project_settings p where p.space_id=document_project(d.id) and p.encryption_mode<>'none')))",
+    )
+    .bind(document)
+    .fetch_one(db)
+    .await?)
 }
 
 /// `(encryption_mode, current_epoch)` of a project.
@@ -1255,6 +1290,34 @@ async fn connector_grants(
     Ok(Json(json!({"project": project, "grants": grants})))
 }
 
+#[utoipa::path(get, path="/documents/{id}/e2ee", params(("id"=Uuid,Path)), security(("paseto"=[])), responses((status=200, description="Document encryption status, keyed-ledger status and owning project mode; no content", body=Value)))]
+async fn document_status(
+    State(s): State<AppState>,
+    auth: AuthContext,
+    Path(id): Path<Uuid>,
+) -> Result<Json<Value>, ApiError> {
+    let mut db = s.pool.acquire().await?;
+    crate::access::require_member(&mut db, id, auth.identity_id).await?;
+    let row: Option<(String, bool, Option<Uuid>, Option<String>)> = sqlx::query_as(
+        "select d.encryption, exists(select 1 from document_storage ds where ds.document_id=d.id and ds.block_hash_key='keyed'), document_project(d.id), (select p.encryption_mode from project_settings p where p.space_id=document_project(d.id)) from document d where d.id=$1 and d.deleted_at is null",
+    )
+    .bind(id)
+    .fetch_optional(&mut *db)
+    .await?;
+    let (encryption, keyed_ledger, project_id, project_mode) = row.ok_or(ApiError::NotFound)?;
+    let encrypted = encryption == "sealed"
+        || keyed_ledger
+        || project_mode.as_deref().is_some_and(|m| m != "none");
+    Ok(Json(json!({
+        "document": id,
+        "encryption": encryption,
+        "keyed_ledger": keyed_ledger,
+        "project_id": project_id,
+        "project_encryption_mode": project_mode.unwrap_or_else(|| "none".into()),
+        "encrypted": encrypted,
+    })))
+}
+
 #[derive(utoipa::OpenApi)]
 #[openapi(paths(
     capabilities,
@@ -1270,6 +1333,7 @@ async fn connector_grants(
     grants_add,
     document_create,
     complete,
+    document_status,
     legacy_erasure_request,
     legacy_erasure_list,
     legacy_erasure_confirm,
@@ -1347,21 +1411,27 @@ pub(crate) async fn check_commit(
 
 /// The matrix feature a document route needs plaintext for, by the path after
 /// `/documents/{id}` (or `/connector/documents/{id}`); `None` for routes that work on sealed
-/// files (members, connector grants, storage, the e2ee routes) or that a sealed file never
-/// reaches with content.
-fn feature_for(connector: bool, rest: &str) -> Option<&'static str> {
+/// files (members, metadata, people, policy, owner, storage, e2ee, verify, relay, manifest).
+fn feature_for(connector: bool, method: &axum::http::Method, rest: &str) -> Option<&'static str> {
     let first = rest.split('/').nth(1).unwrap_or("");
     if connector {
         return (!matches!(first, "e2ee" | "storage" | "relay" | "manifest"))
             .then_some("office_google_addins");
     }
+    if first.is_empty() {
+        return (*method == axum::http::Method::GET).then_some("server_diff");
+    }
     Some(match first {
         "ops" | "batch" | "proposals" | "deploy" | "conflicts" => "web_block_edit",
         "drafts" if rest.ends_with("/sync") => "server_merge",
         "drafts" | "draft" => "drafts_autosave",
-        "structure" | "state" | "history-points" | "compare" => "server_diff",
+        "structure" | "state" | "history-points" | "compare" | "node" | "events"
+        | "checkpoints" | "snapshot" => "server_diff",
         "change-requests" => "server_review_rendering",
-        "versions" => "server_restore",
+        "versions" | "history-recovery" => "server_restore",
+        "uploads" | "imports" => "import",
+        "export.docx" => "download_export",
+        "discussions" => "comments",
         "copies" | "similarity" => "similarity",
         "public" | "public-view" | "publish" => "public_links",
         "provenance" | "nodes" => "office_google_addins",
@@ -1369,15 +1439,50 @@ fn feature_for(connector: bool, rest: &str) -> Option<&'static str> {
     })
 }
 
-/// Middleware: a request to a plaintext-only route of a sealed file gets
-/// `422 encrypted_project` with the feature and the alternative, before any handler runs.
+/// The matrix feature a project-scoped route needs plaintext for, by the path after
+/// `/projects/{id}`; `None` for routes that operate on ciphertext or identifiers only.
+fn project_feature_for(rest: &str) -> Option<&'static str> {
+    let mut parts = rest.split('/');
+    let first = parts.nth(1).unwrap_or("");
+    match first {
+        "issues" | "labels" => Some("project_issues"),
+        "agent-memory" | "agent-sessions" => Some("agent_reads"),
+        "agent" if matches!(parts.next(), Some("sessions" | "memory")) => Some("agent_reads"),
+        _ => None,
+    }
+}
+
+/// Middleware: a request to a plaintext-only route of a sealed file, keyed-ledger file, or
+/// encrypted project gets `422 encrypted_project` with the feature and the alternative,
+/// before any handler runs.
 pub(crate) async fn guard(
     State(pool): State<sqlx::PgPool>,
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
+    let method = request.method().clone();
     let path = request.uri().path();
+    if let Some(tail) = path.strip_prefix("/projects/") {
+        let (id, rest) = tail.split_at(tail.find('/').unwrap_or(tail.len()));
+        if id.contains('%') {
+            return bad("A project id is never percent-encoded").into_response();
+        }
+        let (Ok(id), Some(feature)) = (id.parse::<Uuid>(), project_feature_for(rest)) else {
+            return next.run(request).await;
+        };
+        match sqlx::query_scalar::<_, bool>(
+            "select encryption_mode<>'none' from project_settings where space_id=$1",
+        )
+        .bind(id)
+        .fetch_optional(&pool)
+        .await
+        {
+            Ok(Some(true)) => return encrypted_project(feature).into_response(),
+            Ok(_) => return next.run(request).await,
+            Err(e) => return ApiError::from(e).into_response(),
+        }
+    }
     let (connector, tail) = match path.strip_prefix("/connector/documents/") {
         Some(t) => (true, t),
         None => match path.strip_prefix("/documents/") {
@@ -1390,16 +1495,110 @@ pub(crate) async fn guard(
     if id.contains('%') {
         return bad("A document id is never percent-encoded").into_response();
     }
-    let (Ok(id), Some(feature)) = (id.parse::<Uuid>(), feature_for(connector, rest)) else {
+    let (Ok(id), Some(feature)) = (id.parse::<Uuid>(), feature_for(connector, &method, rest))
+    else {
         return next.run(request).await;
     };
-    match sqlx::query_scalar::<_, bool>("select encryption='sealed' from document where id=$1")
-        .bind(id)
-        .fetch_optional(&pool)
-        .await
+    match sqlx::query_scalar::<_, bool>(
+        "select d.encryption='sealed' or exists(select 1 from document_storage s where s.document_id=d.id and s.block_hash_key='keyed') or exists(select 1 from project_settings p where p.space_id=document_project(d.id) and p.encryption_mode<>'none') from document d where d.id=$1",
+    )
+    .bind(id)
+    .fetch_optional(&pool)
+    .await
     {
         Ok(Some(true)) => encrypted_project(feature).into_response(),
         Ok(_) => next.run(request).await,
         Err(e) => ApiError::from(e).into_response(),
+    }
+}
+
+#[cfg(test)]
+mod guard_tests {
+    use super::*;
+    use axum::http::Method;
+
+    #[test]
+    fn plaintext_document_routes_are_guarded_while_sealed_metadata_routes_stay_open() {
+        for (method, rest, expected) in [
+            (Method::GET, "", Some("server_diff")),
+            (Method::GET, "/", Some("server_diff")),
+            (Method::GET, "/events", Some("server_diff")),
+            (Method::GET, "/node/01JABCDEFGHJKMNPQRSTVWXYZ0", Some("server_diff")),
+            (Method::GET, "/checkpoints/5/nodes", Some("server_diff")),
+            (Method::GET, "/snapshot/abc", Some("server_diff")),
+            (Method::POST, "/uploads", Some("import")),
+            (Method::GET, "/uploads/123", Some("import")),
+            (Method::POST, "/imports", Some("import")),
+            (Method::GET, "/export.docx", Some("download_export")),
+            (Method::POST, "/history-recovery", Some("server_restore")),
+            (Method::GET, "/discussions", Some("comments")),
+            (Method::POST, "/discussions/t1", Some("comments")),
+            // Existing guarded routes preserved verbatim:
+            (Method::GET, "/structure", Some("server_diff")),
+            (Method::POST, "/ops/field-edit", Some("web_block_edit")),
+            (Method::POST, "/batch", Some("web_block_edit")),
+            (Method::GET, "/versions", Some("server_restore")),
+            (Method::POST, "/drafts", Some("drafts_autosave")),
+            (Method::POST, "/drafts/1/sync", Some("server_merge")),
+            (Method::GET, "/change-requests", Some("server_review_rendering")),
+            (Method::GET, "/copies", Some("similarity")),
+            // Legitimate non-content / sealed routes stay open:
+            (Method::GET, "/e2ee", None),
+            (Method::POST, "/e2ee/legacy-erasure", None),
+            (Method::GET, "/storage", None),
+            (Method::POST, "/storage", None),
+            (Method::GET, "/members", None),
+            (Method::POST, "/metadata", None),
+            (Method::GET, "/people", None),
+            (Method::POST, "/policy", None),
+            (Method::POST, "/owner", None),
+            (Method::GET, "/verify", None),
+            (Method::GET, "/merkle-proof/1", None),
+        ] {
+            assert_eq!(feature_for(false, &method, rest), expected, "{method} {rest}");
+        }
+        // Connector routes preserve e2ee, storage, relay, manifest; guard everything else.
+        for allowed in ["/e2ee/grants", "/storage", "/relay", "/manifest"] {
+            assert_eq!(feature_for(true, &Method::GET, allowed), None, "{allowed}");
+        }
+        assert_eq!(
+            feature_for(true, &Method::GET, "/checkpoint"),
+            Some("office_google_addins")
+        );
+        assert_eq!(
+            feature_for(true, &Method::POST, "/uploads"),
+            Some("office_google_addins")
+        );
+    }
+
+    #[test]
+    fn plaintext_project_routes_are_guarded_without_blocking_e2ee_or_history() {
+        assert_eq!(project_feature_for("/issues"), Some("project_issues"));
+        assert_eq!(project_feature_for("/issues/1/comments"), Some("project_issues"));
+        assert_eq!(project_feature_for("/labels"), Some("project_issues"));
+        assert_eq!(project_feature_for("/agent/sessions"), Some("agent_reads"));
+        assert_eq!(
+            project_feature_for("/agent/sessions/abc/turns"),
+            Some("agent_reads")
+        );
+        assert_eq!(project_feature_for("/agent/memory"), Some("agent_reads"));
+        assert_eq!(project_feature_for("/agent-memory"), Some("agent_reads"));
+        assert_eq!(
+            project_feature_for("/agent-sessions/abc/verify"),
+            Some("agent_reads")
+        );
+        for allowed in [
+            "/e2ee",
+            "/e2ee/epochs",
+            "/staging/objects",
+            "/staging/commits",
+            "/history/commits",
+            "/history/refs",
+            "/history/reviews",
+            "/star",
+            "/storage",
+        ] {
+            assert_eq!(project_feature_for(allowed), None, "{allowed}");
+        }
     }
 }

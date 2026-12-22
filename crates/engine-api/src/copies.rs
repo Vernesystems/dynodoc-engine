@@ -75,7 +75,10 @@ pub fn spawn(state: AppState) {
 pub async fn run_once(pool: &PgPool) -> Result<usize, ApiError> {
     let stale: Vec<Uuid> = sqlx::query_scalar(
         "select d.id from document d left join document_fingerprint f on f.document_id=d.id
-         where d.deleted_at is null and exists(select 1 from event e where e.document_id=d.id)
+         where d.deleted_at is null and d.encryption='none'
+           and not exists(select 1 from document_storage ds where ds.document_id=d.id and ds.block_hash_key='keyed')
+           and not exists(select 1 from project_settings ps where ps.space_id=document_project(d.id) and ps.encryption_mode<>'none')
+           and exists(select 1 from event e where e.document_id=d.id)
            and (f.document_id is null or f.version<>$1 or (f.updated_at<now()-interval '15 seconds'
              and (f.title<>d.title or f.through_seq<(select max(seq) from event e where e.document_id=d.id))))
          order by f.updated_at nulls first, d.updated_at desc limit 25",
@@ -138,7 +141,9 @@ pub async fn index_and_detect(pool: &PgPool, id: Uuid) -> Result<Vec<Value>, Api
 
 async fn index(pool: &PgPool, id: Uuid) -> Result<Option<Fingerprint>, ApiError> {
     let Some(title) = sqlx::query_scalar::<_, String>(
-        "select title from document where id=$1 and deleted_at is null",
+        "select d.title from document d where d.id=$1 and d.deleted_at is null and d.encryption='none'
+         and not exists(select 1 from document_storage ds where ds.document_id=d.id and ds.block_hash_key='keyed')
+         and not exists(select 1 from project_settings ps where ps.space_id=document_project(d.id) and ps.encryption_mode<>'none')",
     )
     .bind(id)
     .fetch_optional(pool)

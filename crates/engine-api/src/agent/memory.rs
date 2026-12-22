@@ -381,6 +381,7 @@ async fn agent_read_call(
     q: ReadQuery,
 ) -> Result<Served, AgentFail> {
     let mut admitted = ctx.admit(call).await?;
+    crate::e2ee::refuse_sealed_project(&mut admitted.db, ctx.project, "agent_reads").await?;
     let mode = q.mode.as_deref().unwrap_or("briefing");
     let rows: Vec<Value> = match mode {
         // Active memories whose citations are all still valid; newest first.
@@ -474,6 +475,7 @@ pub(super) async fn agent_propose_call(
     parsed: Result<Json<Value>, JsonRejection>,
 ) -> Result<Served, AgentFail> {
     let mut admitted = ctx.admit(call).await?;
+    crate::e2ee::refuse_sealed_project(&mut admitted.db, ctx.project, "agent_reads").await?;
     let mut body = json_body(parsed)?;
     let asked = body.clone();
     let kind = clean_kind(body.get("kind"))?;
@@ -633,6 +635,7 @@ async fn role(
     if crate::agent::identity::is_agent(db, who).await? {
         return Err(ApiError::Forbidden);
     }
+    crate::e2ee::refuse_sealed_project(db, project, "agent_reads").await?;
     if write && !matches!(role.as_str(), "owner" | "manager" | "editor") {
         return Err(ApiError::Forbidden);
     }
