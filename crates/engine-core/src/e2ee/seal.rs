@@ -655,7 +655,7 @@ mod compression_tests {
         let deflated = miniz_oxide::deflate::compress_to_vec(&huge, 6);
         assert!(deflated.len() < 4096);
 
-        let salt = [0x11; 32];
+        let salt = super::random::<32>().unwrap();
         let framed = 4 + deflated.len();
         let mut plaintext = Vec::with_capacity(padded_len(framed));
         plaintext.extend_from_slice(&(deflated.len() as u32).to_be_bytes());
