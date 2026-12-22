@@ -161,3 +161,47 @@ pub fn replay_log(project: &str, entries: &str) -> Result<String, JsError> {
 pub fn verify_epochs(project: &str, entries: &str, records: &str) -> Result<String, JsError> {
     js(engine::verify_epochs(project, entries, records))
 }
+
+/// Keyless verification of one `DYNOSEAL` object (`Kind::Delta`, `FLAG_DEFLATE`, address, refs).
+#[wasm_bindgen(js_name = validateSealedObject)]
+pub fn validate_sealed_object(address: &str, bytes: &str) -> Result<String, JsError> {
+    js(engine::validate_sealed_object(address, bytes))
+}
+
+/// Keyed Merkle root of a document state under `K_ledger_block`.
+#[wasm_bindgen(js_name = manifestRootKeyed)]
+pub fn manifest_root_keyed(ledger_block_key: &str, state: &str) -> Result<String, JsError> {
+    js(engine::manifest_root_keyed(ledger_block_key, state))
+}
+
+/// Minimal semantic ULID delta from `base` to `next` under `K_ledger_block`.
+#[wasm_bindgen(js_name = diffZkDelta)]
+pub fn diff_zk_delta(ledger_block_key: &str, base: &str, next: &str) -> Result<String, JsError> {
+    js(engine::diff_zk_delta(ledger_block_key, base, next))
+}
+
+/// Apply a semantic ULID delta onto `base` under `K_ledger_block`, failing closed on root mismatch.
+#[wasm_bindgen(js_name = applyZkDelta)]
+pub fn apply_zk_delta(ledger_block_key: &str, base: &str, delta: &str) -> Result<String, JsError> {
+    js(engine::apply_zk_delta(ledger_block_key, base, delta))
+}
+
+/// Hardened event chain hash v2 binding document, commit address, seq, epoch and hashes.
+#[wasm_bindgen(js_name = chainHashV2)]
+pub fn chain_hash_v2(
+    document_id: &str,
+    commit_address: &str,
+    seq: i64,
+    epoch: u32,
+    content_hash: &str,
+    prev_chain_hash: &str,
+) -> Result<String, JsError> {
+    js(engine::chain_hash_v2(
+        document_id,
+        commit_address,
+        seq,
+        epoch,
+        content_hash,
+        prev_chain_hash,
+    ))
+}

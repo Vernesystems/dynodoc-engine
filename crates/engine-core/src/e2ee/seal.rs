@@ -31,10 +31,50 @@ pub const KEY_BLOCK_INFO: &[u8] = b"dynodoc.seal.v1/aead+nonce+commit\0";
 pub const ADDRESS_DOMAIN: &[u8] = b"dynodoc.sealed-object\0v1\0";
 /// Padding buckets of design 8.6; a larger frame is not padded (it is already a chunk).
 pub const BUCKETS: [usize; 10] = [128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536];
-/// Flag bit 0 (compressed) is reserved for bundles and not produced in Phase 1 (design 8.8).
-const KNOWN_FLAGS: u8 = 0;
+/// Flag bit 0: payload inside the framed plaintext is raw-DEFLATE compressed (`miniz_oxide`)
+/// BEFORE power-of-two bucket padding and AES-256-GCM encryption.
+pub const FLAG_DEFLATE: u8 = 0x01;
+/// Flag bit 1: payload is a semantic delta (`Kind::Delta`) encoded relative to a local base.
+pub const FLAG_ZSTD_DELTA: u8 = 0x02;
+pub const KNOWN_FLAGS: u8 = FLAG_DEFLATE | FLAG_ZSTD_DELTA;
 
-/// Object kinds of design 8.2.
+/// Options controlling compression when sealing an object.
+///
+/// CRIME/BREACH mitigation: compression always happens BEFORE power-of-two bucket padding
+/// (`128..65536 B`) and AEAD encryption. Setting `allow_compression = false` forces
+/// uncompressed bucket-padded output even when `compress = true`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SealOptions {
+    pub compress: bool,
+    pub allow_compression: bool,
+}
+
+impl Default for SealOptions {
+    fn default() -> Self {
+        Self {
+            compress: false,
+            allow_compression: true,
+        }
+    }
+}
+
+impl SealOptions {
+    pub const fn compressed() -> Self {
+        Self {
+            compress: true,
+            allow_compression: true,
+        }
+    }
+
+    pub const fn uncompressed() -> Self {
+        Self {
+            compress: false,
+            allow_compression: false,
+        }
+    }
+}
+
+/// Object kinds of design 8.2, plus `Delta = 10` for `zk_delta_only` commits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
 pub enum Kind {
@@ -47,6 +87,7 @@ pub enum Kind {
     Bundle = 7,
     Event = 8,
     StateIndex = 9,
+    Delta = 10,
 }
 
 impl Kind {
@@ -61,6 +102,7 @@ impl Kind {
             7 => Self::Bundle,
             8 => Self::Event,
             9 => Self::StateIndex,
+            10 => Self::Delta,
             _ => return Err(Error::Unsupported("sealed object kind")),
         })
     }
@@ -76,6 +118,7 @@ impl Kind {
             Self::Bundle => "bundle",
             Self::Event => "event",
             Self::StateIndex => "state_index",
+            Self::Delta => "delta",
         }
     }
     /// The plaintext body key: node fields are `fields`, everything else `value`.
@@ -118,6 +161,14 @@ pub struct Header {
 }
 
 impl Header {
+    pub fn is_deflated(&self) -> bool {
+        self.flags & FLAG_DEFLATE != 0
+    }
+
+    pub fn is_delta_encoded(&self) -> bool {
+        self.flags & FLAG_ZSTD_DELTA != 0
+    }
+
     /// Strict parse of a whole object. Returns the header and the ciphertext offset.
     pub fn parse(bytes: &[u8]) -> Result<(Self, usize), Error> {
         if bytes.len() > MAX_OBJECT_BYTES {
@@ -301,13 +352,37 @@ pub fn seal(
     refs: &[Address],
     content: &Value,
 ) -> Result<Vec<u8>, Error> {
-    seal_with_salt(
+    seal_with_options(
         key,
         key_id,
         cid_key,
         ctx,
         refs,
         content,
+        SealOptions::default(),
+    )
+}
+
+/// Seal `content` for `ctx` with explicit compression options (`SealOptions`).
+/// Strictly enforces: Compress (if enabled & allowed) -> Power-of-Two Bucket Pad -> AEAD.
+#[cfg(feature = "local")]
+pub fn seal_with_options(
+    key: &keys::Key,
+    key_id: [u8; 8],
+    cid_key: &keys::Key,
+    ctx: &Context<'_>,
+    refs: &[Address],
+    content: &Value,
+    options: SealOptions,
+) -> Result<Vec<u8>, Error> {
+    seal_with_options_and_salt(
+        key,
+        key_id,
+        cid_key,
+        ctx,
+        refs,
+        content,
+        options,
         super::random::<32>()?,
     )
 }
@@ -324,6 +399,31 @@ pub fn seal_with_salt(
     content: &Value,
     salt: [u8; 32],
 ) -> Result<Vec<u8>, Error> {
+    seal_with_options_and_salt(
+        key,
+        key_id,
+        cid_key,
+        ctx,
+        refs,
+        content,
+        SealOptions::default(),
+        salt,
+    )
+}
+
+/// [`seal_with_options`] with a caller-chosen salt, for deterministic tests and vectors only.
+#[cfg(feature = "local")]
+#[allow(clippy::too_many_arguments)]
+pub fn seal_with_options_and_salt(
+    key: &keys::Key,
+    key_id: [u8; 8],
+    cid_key: &keys::Key,
+    ctx: &Context<'_>,
+    refs: &[Address],
+    content: &Value,
+    options: SealOptions,
+    salt: [u8; 32],
+) -> Result<Vec<u8>, Error> {
     if ctx.epoch == 0 {
         return Err(Error::Malformed("epoch"));
     }
@@ -337,16 +437,26 @@ pub fn seal_with_salt(
         return Err(Error::Limit("child references"));
     }
     let body = body(cid_key, ctx.kind, content);
-    let framed = 4 + body.len();
+    let mut flags = 0u8;
+    let payload = if options.compress && options.allow_compression {
+        flags |= FLAG_DEFLATE;
+        miniz_oxide::deflate::compress_to_vec(&body, 6)
+    } else {
+        body
+    };
+    if ctx.kind == Kind::Delta {
+        flags |= FLAG_ZSTD_DELTA;
+    }
+    let framed = 4 + payload.len();
     let mut plaintext = Vec::with_capacity(padded_len(framed));
-    plaintext.extend_from_slice(&(body.len() as u32).to_be_bytes());
-    plaintext.extend_from_slice(&body);
+    plaintext.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    plaintext.extend_from_slice(&payload);
     plaintext.resize(padded_len(framed), 0);
     let aad = aad(ctx, &raw);
     let block = key_block(key, &salt)?;
     let mut out = Vec::with_capacity(HEADER_LEN + 32 * raw.len() + plaintext.len() + TAG_LEN);
     out.extend_from_slice(MAGIC);
-    out.extend_from_slice(&[FORMAT_VERSION, SUITE, ctx.kind as u8, 0]);
+    out.extend_from_slice(&[FORMAT_VERSION, SUITE, ctx.kind as u8, flags]);
     out.extend_from_slice(&ctx.epoch.to_be_bytes());
     out.extend_from_slice(&key_id);
     out.extend_from_slice(&salt);
@@ -374,7 +484,7 @@ pub fn seal_with_salt(
 }
 
 /// Open an object at `ctx` with the epoch key whose identifier is `key_id`: commitment first, then AES-256-GCM, then the frame, padding,
-/// body shape and the keyed identifier. Returns the content (`fields` or `value`).
+/// optional bounded decompression (`FLAG_DEFLATE`), body shape and the keyed identifier. Returns the content (`fields` or `value`).
 #[cfg(feature = "local")]
 pub fn open(
     key: &keys::Key,
@@ -421,7 +531,21 @@ pub fn open(
     {
         return Err(Error::Malformed("plaintext frame or padding"));
     }
-    let body = &plaintext[4..4 + length];
+    let raw_body = &plaintext[4..4 + length];
+    let decompressed;
+    let body: &[u8] = if header.is_deflated() {
+        decompressed =
+            miniz_oxide::inflate::decompress_to_vec_with_limit(raw_body, MAX_OBJECT_BYTES)
+                .map_err(|e| match e.status {
+                    miniz_oxide::inflate::TINFLStatus::HasMoreOutput => {
+                        Error::Limit("decompressed sealed object bytes")
+                    }
+                    _ => Error::Malformed("compressed sealed body"),
+                })?;
+        &decompressed
+    } else {
+        raw_body
+    };
     let value: Value =
         serde_json::from_slice(body).map_err(|_| Error::Malformed("plaintext body"))?;
     let map = value
@@ -437,4 +561,122 @@ pub fn open(
         return Err(Error::Malformed("plaintext body or keyed identifier"));
     }
     Ok(content.clone())
+}
+
+#[cfg(all(test, feature = "local"))]
+mod compression_tests {
+    use super::*;
+
+    fn test_ctx(kind: Kind) -> Context<'static> {
+        Context {
+            project: Uuid::from_u128(1),
+            document: Some(Uuid::from_u128(2)),
+            node: "delta",
+            kind,
+            epoch: 1,
+            revision: 1,
+        }
+    }
+
+    #[test]
+    fn compress_then_bucket_pad_then_aead_and_allow_compression_policy() {
+        let root = keys::Key::from_bytes([0x42; 32]);
+        let doc = keys::doc_key(&root, Uuid::from_u128(1), Uuid::from_u128(2)).unwrap();
+        let cid = keys::cid_key(&root).unwrap();
+        let key_id = keys::key_id(1, &root);
+        let ctx = test_ctx(Kind::Delta);
+        let payload = json!({"text": "repeated contract clause ".repeat(400)});
+
+        let compressed = seal_with_options(
+            &doc,
+            key_id,
+            &cid,
+            &ctx,
+            &[],
+            &payload,
+            SealOptions::compressed(),
+        )
+        .unwrap();
+        let (hdr, body_at) = Header::parse(&compressed).unwrap();
+        assert_eq!(hdr.kind, Kind::Delta);
+        assert!(hdr.is_deflated());
+        assert!(hdr.is_delta_encoded());
+        let ct_len = compressed.len() - body_at - TAG_LEN;
+        assert!(BUCKETS.contains(&ct_len), "ct_len={ct_len} must be bucketed");
+        assert!(compressed.len() < 512, "compressed payload should shrink dramatically");
+        assert_eq!(open(&doc, key_id, &cid, &ctx, &compressed).unwrap(), payload);
+
+        // Policy `allow_compression = false` forces uncompressed bucket-padded output
+        // even when `compress = true`.
+        let uncompressed = seal_with_options(
+            &doc,
+            key_id,
+            &cid,
+            &ctx,
+            &[],
+            &payload,
+            SealOptions {
+                compress: true,
+                allow_compression: false,
+            },
+        )
+        .unwrap();
+        let (hdr2, body_at2) = Header::parse(&uncompressed).unwrap();
+        assert!(!hdr2.is_deflated());
+        assert!(hdr2.is_delta_encoded());
+        let ct_len2 = uncompressed.len() - body_at2 - TAG_LEN;
+        assert!(BUCKETS.contains(&ct_len2));
+        assert!(uncompressed.len() > compressed.len());
+        assert_eq!(open(&doc, key_id, &cid, &ctx, &uncompressed).unwrap(), payload);
+    }
+
+    #[test]
+    fn zip_bomb_exceeding_max_object_bytes_is_rejected_before_allocating_unbounded_memory() {
+        let root = keys::Key::from_bytes([0x77; 32]);
+        let doc = keys::doc_key(&root, Uuid::from_u128(1), Uuid::from_u128(2)).unwrap();
+        let cid = keys::cid_key(&root).unwrap();
+        let key_id = keys::key_id(1, &root);
+        let ctx = test_ctx(Kind::Delta);
+
+        // Craft a raw DEFLATE stream expanding to MAX_OBJECT_BYTES + 4096 zeros (~1.5 KiB compressed).
+        let huge = vec![b'A'; MAX_OBJECT_BYTES + 4096];
+        let deflated = miniz_oxide::deflate::compress_to_vec(&huge, 6);
+        assert!(deflated.len() < 4096);
+
+        let salt = [0x11; 32];
+        let framed = 4 + deflated.len();
+        let mut plaintext = Vec::with_capacity(padded_len(framed));
+        plaintext.extend_from_slice(&(deflated.len() as u32).to_be_bytes());
+        plaintext.extend_from_slice(&deflated);
+        plaintext.resize(padded_len(framed), 0);
+
+        let aad_bytes = aad(&ctx, &[]);
+        let block = key_block(&doc, &salt).unwrap();
+        let mut out = Vec::new();
+        out.extend_from_slice(MAGIC);
+        out.extend_from_slice(&[
+            FORMAT_VERSION,
+            SUITE,
+            Kind::Delta as u8,
+            FLAG_DEFLATE | FLAG_ZSTD_DELTA,
+        ]);
+        out.extend_from_slice(&ctx.epoch.to_be_bytes());
+        out.extend_from_slice(&key_id);
+        out.extend_from_slice(&salt);
+        out.extend_from_slice(&commitment(&block.commit_key, &aad_bytes));
+        out.extend_from_slice(&0u16.to_be_bytes());
+        let cipher = LessSafeKey::new(UnboundKey::new(&AES_256_GCM, block.key.as_bytes()).unwrap());
+        let tag = cipher
+            .seal_in_place_separate_tag(
+                Nonce::assume_unique_for_key(block.nonce),
+                Aad::from(&aad_bytes),
+                &mut plaintext,
+            )
+            .unwrap();
+        out.extend_from_slice(&plaintext);
+        out.extend_from_slice(tag.as_ref());
+
+        let err = open(&doc, key_id, &cid, &ctx, &out).unwrap_err();
+        assert_eq!(err, Error::Limit("decompressed sealed object bytes"));
+    }
 }

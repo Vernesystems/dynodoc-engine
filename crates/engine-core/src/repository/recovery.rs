@@ -148,6 +148,7 @@ impl Plan {
         self.validate_files(&files)?;
         let result = Commit {
             sealed: None,
+            zk_delta: None,
             version: 2,
             project: self.project,
             parents: vec![self.onto.clone()],

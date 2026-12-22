@@ -1094,6 +1094,7 @@ mod tests {
         let key = Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap();
         let commit = Commit {
             sealed: None,
+            zk_delta: None,
             version: 1,
             project: uuid::Uuid::new_v4(),
             parents: vec![],
@@ -1373,6 +1374,7 @@ mod tests {
         let key = Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap();
         let commit = Commit {
             sealed: None,
+            zk_delta: None,
             version: 1,
             project,
             parents: vec![],

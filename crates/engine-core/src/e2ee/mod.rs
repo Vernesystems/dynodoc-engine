@@ -22,6 +22,7 @@
 //! sealed commit fields. Browsers do the cryptography with Web Crypto around them (decision 041).
 
 pub mod commit;
+pub mod delta;
 #[cfg(feature = "local")]
 pub mod escrow;
 pub mod features;

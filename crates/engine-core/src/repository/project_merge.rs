@@ -169,6 +169,7 @@ impl LocalRepository {
         }
         let commit = Commit {
             sealed: None,
+            zk_delta: None,
             version: if applied.is_empty() { 1 } else { 3 },
             project: self.project(),
             parents: vec![left.clone(), right.clone()],

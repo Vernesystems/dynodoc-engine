@@ -606,6 +606,7 @@ impl super::local::LocalRepository {
             recovery: None,
             same_file_resolutions: Vec::new(),
             sealed: None,
+            zk_delta: None,
             project_resolutions: Vec::new(),
             relocations,
             merge_policy: None,

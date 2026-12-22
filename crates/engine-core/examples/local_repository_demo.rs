@@ -68,6 +68,7 @@ async fn main() -> anyhow::Result<()> {
     let initial = SignedCommit::sign(
         Commit {
             sealed: None,
+            zk_delta: None,
             version: 1,
             project,
             parents: vec![],

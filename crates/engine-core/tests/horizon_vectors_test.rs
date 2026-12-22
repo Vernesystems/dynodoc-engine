@@ -368,6 +368,7 @@ fn commit_from(entry: &Value, project: Uuid) -> (Address, Commit) {
     let recovery = addrs(&entry["recovery"]);
     let commit = Commit {
         sealed: None,
+        zk_delta: None,
         version: n(&entry["version"]) as u8,
         project,
         parents: addrs(&entry["parents"]),

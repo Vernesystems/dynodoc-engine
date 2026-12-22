@@ -39,6 +39,7 @@ async fn main() -> anyhow::Result<()> {
         SignedCommit::sign(
             Commit {
                 sealed: None,
+                zk_delta: None,
                 version: 1,
                 project,
                 parents,
