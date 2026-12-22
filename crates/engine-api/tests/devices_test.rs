@@ -191,6 +191,7 @@ fn commit(key: &Ed25519KeyPair) -> Value {
     json!(SignedCommit::sign(
         Commit {
             sealed: None,
+            zk_delta: None,
             version: 1,
             project: Uuid::new_v4(),
             parents: vec![],

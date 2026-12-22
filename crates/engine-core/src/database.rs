@@ -60,6 +60,11 @@ const HISTORY: &[&str] = &[
     "device_encryption_key",
     "project_e2ee_log",
     "project_key_epoch",
+    // Encrypted review threads, discussions, and issues (schema 148).
+    "project_sealed_thread",
+    // Blind MLS Delivery Service commits and welcomes (schema 149).
+    "project_mls_commit",
+    "project_mls_welcome",
 ];
 const MUTABLE: &[&str] = &[
     // OAuth (schema 58): a grant rotates its refresh token; a revoked one is replaced.
@@ -186,6 +191,8 @@ const INSERT_UPDATE: &[&str] = &[
     // row records its steps.
     "project_key_grant",
     "project_e2ee_migration",
+    // MLS key packages (schema 149): only consumed_at moves once (trigger).
+    "project_mls_key_package",
     // At-rest key-encryption keys (schema 97): status moves on rotation, never deleted.
     "kms_key",
 ];

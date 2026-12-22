@@ -317,6 +317,7 @@ mod tests {
             recovery: None,
             same_file_resolutions: Vec::new(),
             sealed: None,
+            zk_delta: None,
             project_resolutions: Vec::new(),
             relocations: Vec::new(),
             merge_policy: None,

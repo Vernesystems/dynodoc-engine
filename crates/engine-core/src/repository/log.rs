@@ -237,6 +237,7 @@ mod tests {
         let signed = SignedCommit::sign(
             Commit {
                 sealed: None,
+                zk_delta: None,
                 version,
                 project,
                 parents,

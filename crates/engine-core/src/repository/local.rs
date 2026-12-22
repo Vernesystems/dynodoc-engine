@@ -34,7 +34,9 @@ pub use horizon_apply::{
     ApplyReport, RehydrateReport, RemoteSkeletonReport, StoredHorizon, VerifyReport,
 };
 pub use retention::{GcPlan, GcPlanOptions, Physical};
-pub use storage::{StorageLimits, StorageUsage, HORIZON_SCHEMA_VERSION, SCHEMA_VERSION};
+pub use storage::{
+    StorageLimits, StorageUsage, HORIZON_SCHEMA_VERSION, SCHEMA_VERSION, ZK_SCHEMA_VERSION,
+};
 
 const SCHEMA: &str = "
 create table if not exists local_meta(singleton integer primary key check(singleton=1), version integer not null, project text not null);
@@ -69,6 +71,31 @@ pub struct ObjectKey {
 pub struct ObjectPacket {
     pub key: ObjectKey,
     pub bytes: Vec<u8>,
+}
+
+/// Pinned local original document base for `zk_delta_only` sync. Original files and any
+/// objects tracked in `local_only_objects` are strictly excluded from remote transfers.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LocalBasePin {
+    pub document: DocumentId,
+    pub local_path: String,
+    pub base_manifest_root: String,
+    pub base_object: Option<Address>,
+    pub local_only: bool,
+    pub pinned_at: i64,
+}
+
+async fn ensure_zk_schema(tx: &mut SqliteConnection) -> Result<(), Error> {
+    let version: i64 = sqlx::query_scalar("select version from local_meta where singleton=1")
+        .fetch_one(&mut *tx)
+        .await?;
+    if version < HORIZON_SCHEMA_VERSION {
+        storage::upgrade_horizons(&mut *tx).await?;
+    }
+    if version < ZK_SCHEMA_VERSION {
+        storage::upgrade_zk(&mut *tx).await?;
+    }
+    Ok(())
 }
 
 struct Store<'a> {
@@ -818,14 +845,26 @@ impl LocalRepository {
             super::relocation::verify_commit(&parent.commit, &signed.commit, states).await?;
         }
         for file in signed.commit.files.values() {
-            typed::read_state(
-                &mut store,
-                file.document,
-                &file.state,
-                Limits::default(),
-                Default::default(),
-            )
-            .await?;
+            if let Some(zk) = &signed.commit.zk_delta {
+                let raw = store.get(file.document, &file.state).await?;
+                let header = crate::e2ee::seal::validate(&file.state, &raw)
+                    .map_err(|_| Error::Invalid("zk_delta object validation"))?;
+                if header.kind != crate::e2ee::seal::Kind::Delta || header.epoch > zk.epoch {
+                    return Err(Error::Invalid("zk_delta object kind or epoch"));
+                }
+            } else if signed.commit.sealed.is_some() {
+                crate::e2ee::state::traverse(&mut store, file.document, &file.state, 1_000_000)
+                    .await?;
+            } else {
+                typed::read_state(
+                    &mut store,
+                    file.document,
+                    &file.state,
+                    Limits::default(),
+                    Default::default(),
+                )
+                .await?;
+            }
         }
         horizon_apply::admit_released(&mut tx, &address, height).await?;
         sqlx::query("insert into commits(address,body,height) values(?,?,?) on conflict(address) do nothing")
@@ -1145,6 +1184,8 @@ impl LocalRepository {
     }
 
     /// Bounded resumable inventory. A cursor is the last key in a successful page.
+    /// Objects pinned in `local_only_objects` (schema 5+) are strictly excluded so local
+    /// original base documents never appear in remote transfer inventories.
     pub async fn inventory(
         &self,
         after: Option<&ObjectKey>,
@@ -1156,8 +1197,31 @@ impl LocalRepository {
         let (document, address) = after.map_or((String::new(), String::new()), |key| {
             (key.document.0.to_string(), key.address.as_str().into())
         });
-        let rows: Vec<(String, String)> = sqlx::query_as("select document,address from objects where (document,address)>(?,?) order by document,address limit ?")
-            .bind(document).bind(address).bind(limit as i64).fetch_all(&self.pool).await?;
+        let version: i64 = sqlx::query_scalar("select version from local_meta where singleton=1")
+            .fetch_one(&self.pool)
+            .await?;
+        let rows: Vec<(String, String)> = if version >= ZK_SCHEMA_VERSION {
+            sqlx::query_as(
+                "select o.document,o.address from objects o \
+                 where (o.document,o.address)>(?,?) \
+                   and not exists(select 1 from local_only_objects l where l.document=o.document and l.address=o.address) \
+                 order by o.document,o.address limit ?",
+            )
+            .bind(document)
+            .bind(address)
+            .bind(limit as i64)
+            .fetch_all(&self.pool)
+            .await?
+        } else {
+            sqlx::query_as(
+                "select document,address from objects where (document,address)>(?,?) order by document,address limit ?",
+            )
+            .bind(document)
+            .bind(address)
+            .bind(limit as i64)
+            .fetch_all(&self.pool)
+            .await?
+        };
         rows.into_iter()
             .map(|(document, address)| {
                 Ok(ObjectKey {
@@ -1169,6 +1233,207 @@ impl LocalRepository {
                 })
             })
             .collect()
+    }
+
+    /// Pin a local original base file and mark its local object addresses as `local_only`
+    /// so they are never returned by remote transfer [`Self::inventory`]. Lazily upgrades the
+    /// local SQLite repository to schema 5 (`ZK_SCHEMA_VERSION`).
+    pub async fn pin_local_base(
+        &self,
+        document: DocumentId,
+        local_path: &str,
+        base_manifest_root: &str,
+        base_object: Option<&Address>,
+        local_only_objects: &[Address],
+        pinned_at: i64,
+    ) -> Result<LocalBasePin, Error> {
+        if document.0.is_nil() || local_path.trim().is_empty() || pinned_at < 0 {
+            return Err(Error::Invalid("local base pin arguments"));
+        }
+        super::unhex(base_manifest_root, 32)?;
+        let mut tx = self.pool.begin().await?;
+        ensure_zk_schema(&mut tx).await?;
+        let doc_str = document.0.to_string();
+        sqlx::query(
+            "insert into local_base_pin(document,local_path,base_manifest_root,base_object,local_only,pinned_at) \
+             values(?,?,?,?,1,?) \
+             on conflict(document) do update set local_path=excluded.local_path, \
+               base_manifest_root=excluded.base_manifest_root, \
+               base_object=excluded.base_object, \
+               local_only=1, \
+               pinned_at=excluded.pinned_at",
+        )
+        .bind(&doc_str)
+        .bind(local_path)
+        .bind(base_manifest_root)
+        .bind(base_object.map(Address::as_str))
+        .bind(pinned_at)
+        .execute(&mut *tx)
+        .await?;
+        if let Some(root) = base_object {
+            sqlx::query(
+                "insert into local_only_objects(document,address) values(?,?) on conflict do nothing",
+            )
+            .bind(&doc_str)
+            .bind(root.as_str())
+            .execute(&mut *tx)
+            .await?;
+        }
+        for addr in local_only_objects {
+            sqlx::query(
+                "insert into local_only_objects(document,address) values(?,?) on conflict do nothing",
+            )
+            .bind(&doc_str)
+            .bind(addr.as_str())
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(LocalBasePin {
+            document,
+            local_path: local_path.to_owned(),
+            base_manifest_root: base_manifest_root.to_owned(),
+            base_object: base_object.cloned(),
+            local_only: true,
+            pinned_at,
+        })
+    }
+
+    /// Retrieve the local base pin for `document`, if any.
+    pub async fn get_local_base(
+        &self,
+        document: DocumentId,
+    ) -> Result<Option<LocalBasePin>, Error> {
+        let version: i64 = sqlx::query_scalar("select version from local_meta where singleton=1")
+            .fetch_one(&self.pool)
+            .await?;
+        if version < ZK_SCHEMA_VERSION {
+            return Ok(None);
+        }
+        let row: Option<(String, String, String, Option<String>, i64, i64)> = sqlx::query_as(
+            "select document,local_path,base_manifest_root,base_object,local_only,pinned_at from local_base_pin where document=?",
+        )
+        .bind(document.0.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(
+            |(doc, local_path, base_manifest_root, base_object, local_only, pinned_at)| {
+                Ok(LocalBasePin {
+                    document: DocumentId(
+                        uuid::Uuid::parse_str(&doc)
+                            .map_err(|_| Error::Invalid("stored document id"))?,
+                    ),
+                    local_path,
+                    base_manifest_root,
+                    base_object: base_object.map(Address::try_from).transpose()?,
+                    local_only: local_only != 0,
+                    pinned_at,
+                })
+            },
+        )
+        .transpose()
+    }
+
+    /// List all pinned local bases ordered by document id.
+    pub async fn list_local_bases(&self) -> Result<Vec<LocalBasePin>, Error> {
+        let version: i64 = sqlx::query_scalar("select version from local_meta where singleton=1")
+            .fetch_one(&self.pool)
+            .await?;
+        if version < ZK_SCHEMA_VERSION {
+            return Ok(Vec::new());
+        }
+        let rows: Vec<(String, String, String, Option<String>, i64, i64)> = sqlx::query_as(
+            "select document,local_path,base_manifest_root,base_object,local_only,pinned_at from local_base_pin order by document",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(
+                |(doc, local_path, base_manifest_root, base_object, local_only, pinned_at)| {
+                    Ok(LocalBasePin {
+                        document: DocumentId(
+                            uuid::Uuid::parse_str(&doc)
+                                .map_err(|_| Error::Invalid("stored document id"))?,
+                        ),
+                        local_path,
+                        base_manifest_root,
+                        base_object: base_object.map(Address::try_from).transpose()?,
+                        local_only: local_only != 0,
+                        pinned_at,
+                    })
+                },
+            )
+            .collect()
+    }
+
+    /// Whether `(document, address)` is marked local-only (excluded from remote push).
+    pub async fn is_local_only_object(
+        &self,
+        document: DocumentId,
+        address: &Address,
+    ) -> Result<bool, Error> {
+        let version: i64 = sqlx::query_scalar("select version from local_meta where singleton=1")
+            .fetch_one(&self.pool)
+            .await?;
+        if version < ZK_SCHEMA_VERSION {
+            return Ok(false);
+        }
+        Ok(sqlx::query_scalar(
+            "select exists(select 1 from local_only_objects where document=? and address=?)",
+        )
+        .bind(document.0.to_string())
+        .bind(address.as_str())
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
+    /// Validate and store one `DYNOSEAL` object in the local object store.
+    pub async fn store_sealed_object(
+        &self,
+        document: DocumentId,
+        address: &Address,
+        bytes: &[u8],
+    ) -> Result<bool, Error> {
+        crate::e2ee::seal::validate(address, bytes)
+            .map_err(|_| Error::Invalid("sealed object validation"))?;
+        let mut tx = self.pool.begin().await?;
+        let inserted = Store {
+            connection: &mut tx,
+            read_budget: None,
+            packed: self.schema >= 3,
+        }
+        .put(document, address, bytes)
+        .await?;
+        tx.commit().await?;
+        Ok(inserted)
+    }
+
+    /// Validate and store a signed v5 `zk_delta` commit, ensuring the repository is at
+    /// schema 5 and none of the commit's delta objects are marked `local_only`.
+    pub async fn store_zk_delta_commit(&self, signed: &SignedCommit) -> Result<Address, Error> {
+        if signed.commit.version != 5 || signed.commit.zk_delta.is_none() {
+            return Err(Error::Invalid("expected v5 zk_delta commit"));
+        }
+        {
+            let mut tx = self.pool.begin().await?;
+            ensure_zk_schema(&mut tx).await?;
+            for file in signed.commit.files.values() {
+                let local_only: bool = sqlx::query_scalar(
+                    "select exists(select 1 from local_only_objects where document=? and address=?)",
+                )
+                .bind(file.document.0.to_string())
+                .bind(file.state.as_str())
+                .fetch_one(&mut *tx)
+                .await?;
+                if local_only {
+                    return Err(Error::Invalid(
+                        "zk_delta commit cannot reference a local-only base object",
+                    ));
+                }
+            }
+            tx.commit().await?;
+        }
+        self.import_commit(signed).await
     }
     pub async fn missing(&self, keys: &[ObjectKey]) -> Result<Vec<ObjectKey>, Error> {
         if keys.len() > 256 {
@@ -1903,6 +2168,183 @@ mod tests {
                 ("alpha".to_string(), alpha_head),
                 ("main".to_string(), main_head),
             ]
+        );
+        cleanup(ro, &file).await;
+    }
+
+    #[tokio::test]
+    async fn local_base_pin_excludes_original_base_objects_from_remote_inventory_and_stores_zk_delta(
+    ) {
+        use crate::e2ee::{
+            commit::{self, ZkDelta, ZkFileEntry},
+            delta,
+            keys::{self, Key},
+            seal::{self, Context, Kind, SealOptions},
+        };
+        let file = path();
+        let project = uuid::Uuid::new_v4();
+        let doc_uuid = uuid::Uuid::new_v4();
+        let doc = DocumentId(doc_uuid);
+        let repo = LocalRepository::open(&file, project).await.unwrap();
+
+        // Store local base state objects and collect their addresses.
+        let base_state = state("Local confidential original agreement");
+        let (base_root_obj, _) = repo.write_state(doc, &base_state).await.unwrap();
+        let all_base_keys = repo.inventory(None, 256).await.unwrap();
+        assert!(!all_base_keys.is_empty());
+        let base_addrs: Vec<Address> = all_base_keys.iter().map(|k| k.address.clone()).collect();
+
+        // Derive epoch keys and compute keyed manifest roots + minimal sealed delta.
+        let root_key = Key::from_bytes([0x61; 32]);
+        let doc_key = keys::doc_key(&root_key, project, doc_uuid).unwrap();
+        let meta_key = keys::meta_key(&root_key).unwrap();
+        let cid_key = keys::cid_key(&root_key).unwrap();
+        let ledger_key = keys::ledger_block_key(&doc_key).unwrap();
+        let key_id = keys::key_id(1, &root_key);
+
+        let edited = state("Local confidential original agreement - revised section 2");
+        let doc_delta = delta::diff(ledger_key.as_bytes(), &base_state, &edited).unwrap();
+        let (delta_addr, delta_bytes) = delta::seal_delta(
+            &doc_key,
+            key_id,
+            &cid_key,
+            project,
+            doc_uuid,
+            1,
+            1,
+            &doc_delta,
+            SealOptions::compressed(),
+        )
+        .unwrap();
+
+        // Pin local base + mark all base objects local_only: remote inventory must become EMPTY!
+        let pin = repo
+            .pin_local_base(
+                doc,
+                "C:/vault/agreement.docx",
+                &doc_delta.base_manifest_root,
+                Some(&base_root_obj),
+                &base_addrs,
+                1_791_000_000_000,
+            )
+            .await
+            .unwrap();
+        assert!(pin.local_only);
+        assert_eq!(repo.get_local_base(doc).await.unwrap(), Some(pin.clone()));
+        assert_eq!(repo.list_local_bases().await.unwrap(), vec![pin]);
+        assert!(repo
+            .is_local_only_object(doc, &base_root_obj)
+            .await
+            .unwrap());
+        assert!(
+            repo.inventory(None, 256).await.unwrap().is_empty(),
+            "local-only base objects must never appear in remote transfer inventory"
+        );
+
+        // Store the opaque DYNOSEAL Kind::Delta object and Commit v5.
+        assert!(repo
+            .store_sealed_object(doc, &delta_addr, &delta_bytes)
+            .await
+            .unwrap());
+        let remote_keys = repo.inventory(None, 256).await.unwrap();
+        assert_eq!(
+            remote_keys,
+            vec![ObjectKey {
+                document: doc,
+                address: delta_addr.clone()
+            }]
+        );
+
+        let msg_bytes = seal::seal_with_options(
+            &meta_key,
+            key_id,
+            &cid_key,
+            &Context {
+                project,
+                document: None,
+                node: commit::MESSAGE_NODE,
+                kind: Kind::Meta,
+                epoch: 1,
+                revision: 0,
+            },
+            &[],
+            &serde_json::json!("Revised section 2"),
+            SealOptions::compressed(),
+        )
+        .unwrap();
+        let paths_bytes = seal::seal_with_options(
+            &meta_key,
+            key_id,
+            &cid_key,
+            &Context {
+                project,
+                document: None,
+                node: commit::PATHS_NODE,
+                kind: Kind::Meta,
+                epoch: 1,
+                revision: 0,
+            },
+            &[],
+            &serde_json::json!({ doc_uuid.to_string(): "agreement.docx" }),
+            SealOptions::compressed(),
+        )
+        .unwrap();
+        let signer = Ed25519KeyPair::from_seed_unchecked(&[9; 32]).unwrap();
+        let v5 = SignedCommit::sign(
+            Commit {
+                version: 5,
+                project,
+                parents: vec![],
+                files: BTreeMap::from([(
+                    doc_uuid.to_string(),
+                    crate::repository::FileEntry {
+                        document: doc,
+                        state: delta_addr.clone(),
+                    },
+                )]),
+                author_key: String::new(),
+                authored_at_ms: 1_791_000_000_000,
+                message: String::new(),
+                recovery: None,
+                same_file_resolutions: Vec::new(),
+                project_resolutions: Vec::new(),
+                relocations: Vec::new(),
+                merge_policy: None,
+                sealed: None,
+                zk_delta: Some(Box::new(ZkDelta {
+                    epoch: 1,
+                    membership_head: "ab".repeat(32),
+                    message: commit::encode(&msg_bytes),
+                    paths: commit::encode(&paths_bytes),
+                    files: BTreeMap::from([(
+                        doc_uuid.to_string(),
+                        ZkFileEntry {
+                            document: doc,
+                            base_manifest_root: doc_delta.base_manifest_root.clone(),
+                            post_manifest_root: doc_delta.post_manifest_root.clone(),
+                            delta_object: delta_addr.clone(),
+                        },
+                    )]),
+                })),
+            },
+            &signer,
+        )
+        .unwrap();
+        let commit_addr = repo.store_zk_delta_commit(&v5).await.unwrap();
+        assert_eq!(repo.commit(&commit_addr).await.unwrap(), v5);
+
+        // Reopen schema-5 repo read-only and verify pins & inventory stay intact.
+        repo.close().await;
+        let ro = LocalRepository::open_read_only(&file, project)
+            .await
+            .unwrap();
+        assert_eq!(ro.list_local_bases().await.unwrap().len(), 1);
+        assert_eq!(
+            ro.inventory(None, 256).await.unwrap(),
+            vec![ObjectKey {
+                document: doc,
+                address: delta_addr
+            }]
         );
         cleanup(ro, &file).await;
     }

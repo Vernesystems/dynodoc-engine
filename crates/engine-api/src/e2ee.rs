@@ -60,6 +60,21 @@ pub fn router() -> Router<AppState> {
         )
         .route("/projects/{id}/e2ee/documents", post(document_create))
         .route("/projects/{id}/e2ee/complete", post(complete))
+        .route("/projects/{id}/e2ee/policy", post(set_policy))
+        .route(
+            "/projects/{id}/e2ee/threads",
+            get(threads_list).post(threads_create),
+        )
+        .route(
+            "/projects/{id}/e2ee/mls/key-packages",
+            get(mls_key_package_list).post(mls_key_package_publish),
+        )
+        .route(
+            "/projects/{id}/e2ee/mls/commits",
+            get(mls_commit_list).post(mls_commit_append),
+        )
+        .route("/projects/{id}/e2ee/mls/welcomes", get(mls_welcome_list))
+        .route("/documents/{id}/e2ee", get(document_status))
         .route(
             "/documents/{id}/e2ee/legacy-erasure",
             post(legacy_erasure_request),
@@ -97,16 +112,26 @@ fn refused(error: engine_core::e2ee::Error) -> ApiError {
 /// `422 encrypted_project` for a feature that needs plaintext on the service.
 pub(crate) fn encrypted_project(feature: &str) -> ApiError {
     let row = features::feature(feature);
+    let alternative = row
+        .map(|r| r.alternative)
+        .filter(|a| !a.is_empty())
+        .unwrap_or(match feature {
+            "import" => "client_sealed_import",
+            "download_export" => "client_sealed_export",
+            "comments" => "client_sealed_comments",
+            "project_issues" => "client_sealed_issues",
+            _ => "client_e2ee",
+        });
     coded(
         StatusCode::UNPROCESSABLE_ENTITY,
         "encrypted_project",
         "This file is in an encrypted project (pre-release, not independently reviewed): the service holds only ciphertext and cannot do this. Use the named alternative on your device.",
-        json!({"feature": feature, "alternative": row.map_or("", |r| r.alternative), "phase": row.map_or("", |r| r.phase)}),
+        json!({"feature": feature, "alternative": alternative, "phase": row.map_or("", |r| r.phase)}),
     )
 }
 
 /// Refuse `feature` for a document whose content the service cannot read: a sealed document,
-/// or a ledger document with keyed block hashes.
+/// a ledger document with keyed block hashes, or a document in an encrypted project.
 pub(crate) async fn refuse_sealed(
     db: &mut PgConnection,
     document: Uuid,
@@ -118,14 +143,38 @@ pub(crate) async fn refuse_sealed(
     Ok(())
 }
 
+/// Refuse `feature` for an encrypted project (plaintext project-level features like issues,
+/// agent sessions, and agent memory).
+pub(crate) async fn refuse_sealed_project(
+    db: &mut PgConnection,
+    project: Uuid,
+    feature: &str,
+) -> Result<(), ApiError> {
+    if sealed_project(db, project).await? {
+        return Err(encrypted_project(feature));
+    }
+    Ok(())
+}
+
+pub(crate) async fn sealed_project(db: &mut PgConnection, project: Uuid) -> Result<bool, ApiError> {
+    Ok(sqlx::query_scalar(
+        "select exists(select 1 from project_settings p where p.space_id=$1 and (p.encryption_mode<>'none' or p.retention_mode='zk_delta_only'))",
+    )
+    .bind(project)
+    .fetch_one(db)
+    .await?)
+}
+
 pub(crate) async fn sealed_document(
     db: &mut PgConnection,
     document: Uuid,
 ) -> Result<bool, ApiError> {
-    Ok(sqlx::query_scalar("select exists(select 1 from document d where d.id=$1 and (d.encryption='sealed' or exists(select 1 from document_storage s where s.document_id=d.id and s.block_hash_key='keyed')))")
-        .bind(document)
-        .fetch_one(db)
-        .await?)
+    Ok(sqlx::query_scalar(
+        "select exists(select 1 from document d where d.id=$1 and (d.encryption='sealed' or exists(select 1 from document_storage s where s.document_id=d.id and s.block_hash_key='keyed') or exists(select 1 from project_settings p where p.space_id=document_project(d.id) and (p.encryption_mode<>'none' or p.retention_mode='zk_delta_only'))))",
+    )
+    .bind(document)
+    .fetch_one(db)
+    .await?)
 }
 
 /// `(encryption_mode, current_epoch)` of a project.
@@ -137,6 +186,45 @@ pub(crate) async fn mode(db: &mut PgConnection, project: Uuid) -> Result<(String
         .ok_or(ApiError::NotFound)
 }
 
+/// `(retention_mode, allow_compression)` of a project.
+pub(crate) async fn retention_policy(
+    db: &mut PgConnection,
+    project: Uuid,
+) -> Result<(String, bool), ApiError> {
+    sqlx::query_as(
+        "select retention_mode,allow_compression from project_settings where space_id=$1",
+    )
+    .bind(project)
+    .fetch_optional(db)
+    .await?
+    .ok_or(ApiError::NotFound)
+}
+
+/// Highest active key epoch of a project: strictly `project_settings.current_epoch` for
+/// `hpke_v1` projects, or the maximum of `current_epoch` and the latest committed MLS epoch
+/// in `project_mls_commit` when `group_key_mode = 'mls_v1'` (without clobbering
+/// `project_settings.current_epoch`, which stays owned by `project_key_epoch`).
+pub(crate) async fn effective_epoch(db: &mut PgConnection, project: Uuid) -> Result<i64, ApiError> {
+    let (current_epoch, group_mode): (i32, String) = sqlx::query_as(
+        "select current_epoch, group_key_mode from project_settings where space_id=$1",
+    )
+    .bind(project)
+    .fetch_optional(&mut *db)
+    .await?
+    .ok_or(ApiError::NotFound)?;
+    let mut epoch = i64::from(current_epoch);
+    if group_mode == "mls_v1" {
+        let mls_epoch: i64 = sqlx::query_scalar(
+            "select coalesce(max(epoch), 0) from project_mls_commit where project_id=$1",
+        )
+        .bind(project)
+        .fetch_one(&mut *db)
+        .await?;
+        epoch = epoch.max(mls_epoch);
+    }
+    Ok(epoch)
+}
+
 #[utoipa::path(get, path="/capabilities", responses((status=200, description="Encrypted-project formats and suites this server stores and checks", body=Value)))]
 async fn capabilities(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
     // The installation id clients bind their encryption keys to (not secret).
@@ -144,7 +232,9 @@ async fn capabilities(State(s): State<AppState>) -> Result<Json<Value>, ApiError
         .fetch_one(&s.pool)
         .await?;
     Ok(Json(json!({"installation": installation, "e2ee": {
-        "formats": ["seal-1", "typed-4", "commit-4"],
+        "formats": ["seal-1", "typed-4", "commit-4", "commit-5", "delta-10"],
+        "retention_modes": ["standard", "zk_delta_only"],
+        "group_key_modes": ["hpke_v1", "mls_v1"],
         "suites": [engine_core::e2ee::seal::SUITE],
         "grant_suite": {"kem": 32, "kdf": 1, "aead": 2},
         "relay_encodings": ["x25519-aes256gcm-v1"],
@@ -224,7 +314,7 @@ async fn entries(db: &mut PgConnection, project: Uuid) -> Result<Vec<SignedEntry
 }
 
 /// The project's membership as its stored, verified log states it.
-async fn replay(db: &mut PgConnection, project: Uuid) -> Result<Log, ApiError> {
+pub(crate) async fn replay(db: &mut PgConnection, project: Uuid) -> Result<Log, ApiError> {
     Log::replay(project, &entries(db, project).await?)
         .map_err(|e| ApiError::Internal(format!("stored membership log no longer verifies: {e}")))
 }
@@ -244,14 +334,24 @@ async fn insert_entry(
     Ok(index)
 }
 
-/// Grant, log and epoch bytes stay within the per-project budget.
+/// Grant, log, epoch, MLS, and sealed-thread bytes stay within the per-project budget.
 async fn budget(
     tx: &mut Transaction<'_, Postgres>,
     project: Uuid,
     adding: usize,
 ) -> Result<(), ApiError> {
-    let used: i64 = sqlx::query_scalar("select coalesce((select sum(octet_length(body)) from project_e2ee_log where project_id=$1),0)::bigint + coalesce((select sum(octet_length(record)) from project_key_epoch where project_id=$1),0)::bigint + coalesce((select sum(octet_length(grant_body)) from project_key_grant where project_id=$1),0)::bigint")
-        .bind(project).fetch_one(&mut **tx).await?;
+    let used: i64 = sqlx::query_scalar(
+        "select coalesce((select sum(octet_length(body)) from project_e2ee_log where project_id=$1),0)::bigint \
+         + coalesce((select sum(octet_length(record)) from project_key_epoch where project_id=$1),0)::bigint \
+         + coalesce((select sum(octet_length(grant_body)) from project_key_grant where project_id=$1),0)::bigint \
+         + coalesce((select sum(octet_length(body)) from project_mls_key_package where project_id=$1),0)::bigint \
+         + coalesce((select sum(octet_length(body)) from project_mls_commit where project_id=$1),0)::bigint \
+         + coalesce((select sum(octet_length(body)) from project_mls_welcome where project_id=$1),0)::bigint \
+         + coalesce((select sum(octet_length(sealed_body)) from project_sealed_thread where project_id=$1),0)::bigint",
+    )
+    .bind(project)
+    .fetch_one(&mut **tx)
+    .await?;
     if used + adding as i64 > PROJECT_KEY_BYTES {
         return Err(ApiError::StorageLimit);
     }
@@ -297,18 +397,29 @@ async fn status(
 ) -> Result<Json<Value>, ApiError> {
     let mut db = s.pool.acquire().await?;
     projects::require(&mut db, id, auth.identity_id).await?;
-    let row: (String, i32, bool, bool, String, bool) = sqlx::query_as("select encryption_mode,current_epoch,sealed_name,escrow_required,agent_delegation,rotation_pending from project_settings where space_id=$1")
+    let row: (String, i32, bool, bool, String, bool, String, bool, String) = sqlx::query_as("select encryption_mode,current_epoch,sealed_name,escrow_required,agent_delegation,rotation_pending,retention_mode,allow_compression,group_key_mode from project_settings where space_id=$1")
         .bind(id).fetch_one(&mut *db).await?;
     let head: Option<(i64, String)> = sqlx::query_as("select index,entry_hash from project_e2ee_log where project_id=$1 order by index desc limit 1")
         .bind(id).fetch_optional(&mut *db).await?;
     let legacy: i64 = sqlx::query_scalar("select count(*) from document d where document_project(d.id)=$1 and d.deleted_at is null and d.encryption='none' and not exists(select 1 from document_storage s where s.document_id=d.id and s.block_hash_key='keyed')")
         .bind(id).fetch_one(&mut *db).await?;
+    let mls_epoch: i64 = sqlx::query_scalar(
+        "select coalesce(max(epoch), 0) from project_mls_commit where project_id=$1",
+    )
+    .bind(id)
+    .fetch_one(&mut *db)
+    .await?;
     Ok(Json(json!({
-        "mode": row.0, "current_epoch": row.1, "sealed_name": row.2, "escrow_required": row.3,
+        "mode": row.0, "current_epoch": row.1, "mls_epoch": mls_epoch, "sealed_name": row.2, "escrow_required": row.3,
         "agent_delegation": row.4, "rotation_pending": row.5,
+        "retention_mode": row.6, "allow_compression": row.7, "group_key_mode": row.8,
         "log_head": head.map(|(i, h)| json!({"index": i, "hash": h})),
         "legacy_plaintext_files": if row.0 == "none" { 0 } else { legacy },
-        "label": "Encrypted project (pre-release, not independently reviewed)",
+        "label": if row.6 == "zk_delta_only" {
+            "Private project (original files stay on your computer only)"
+        } else {
+            "Encrypted project (pre-release, not independently reviewed)"
+        },
     })))
 }
 
@@ -1255,6 +1366,736 @@ async fn connector_grants(
     Ok(Json(json!({"project": project, "grants": grants})))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PolicyUpdate {
+    retention_mode: Option<String>,
+    allow_compression: Option<bool>,
+    group_key_mode: Option<String>,
+}
+
+#[utoipa::path(post, path="/projects/{id}/e2ee/policy", params(("id"=Uuid,Path)), request_body=Value, security(("paseto"=[])), responses((status=200, description="Updated private project storage and group key policy", body=Value),(status=400, description="Invalid policy value"),(status=403, description="Owners and managers only"),(status=422, description="Private storage mode requires an encrypted project")))]
+async fn set_policy(
+    State(s): State<AppState>,
+    auth: AuthContext,
+    Path(id): Path<Uuid>,
+    Json(input): Json<PolicyUpdate>,
+) -> Result<Json<Value>, ApiError> {
+    let mut tx = s.pool.begin().await?;
+    devices::account_lock(&mut tx, &auth).await?;
+    let role = projects::lock(&mut tx, id, auth.identity_id).await?;
+    if !matches!(role.as_str(), "owner" | "manager") {
+        return Err(ApiError::Forbidden);
+    }
+    let (enc_mode, _) = mode(&mut tx, id).await?;
+    let (mut retention, mut allow_comp) = retention_policy(&mut tx, id).await?;
+    let mut group_mode: String =
+        sqlx::query_scalar("select group_key_mode from project_settings where space_id=$1")
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+    if let Some(rm) = input.retention_mode {
+        if !matches!(rm.as_str(), "standard" | "zk_delta_only") {
+            return Err(bad("Choose standard or local-only private storage mode"));
+        }
+        if retention == "zk_delta_only" && rm == "standard" {
+            return Err(coded(
+                StatusCode::CONFLICT,
+                "policy_downgrade_refused",
+                "Local-only original file storage cannot be downgraded back to standard mode.",
+                json!({"retention_mode": retention}),
+            ));
+        }
+        if rm == "zk_delta_only" && enc_mode == "none" {
+            return Err(coded(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "mode_mismatch",
+                "Turn on project encryption before enabling local-only original file storage.",
+                json!({"mode": enc_mode}),
+            ));
+        }
+        if rm == "zk_delta_only" && retention != "zk_delta_only" {
+            let plaintext_docs: i64 = sqlx::query_scalar(
+                "select count(*) from document d where document_project(d.id)=$1 and d.deleted_at is null and d.encryption='none' and not exists(select 1 from document_storage s where s.document_id=d.id and s.block_hash_key='keyed')",
+            )
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+            if plaintext_docs > 0 {
+                return Err(coded(
+                    StatusCode::CONFLICT,
+                    "legacy_plaintext",
+                    "Seal or remove all unencrypted files before enabling local-only private storage.",
+                    json!({"files": plaintext_docs}),
+                ));
+            }
+        }
+        retention = rm;
+    }
+    if let Some(ac) = input.allow_compression {
+        allow_comp = ac;
+    }
+    if let Some(gm) = input.group_key_mode {
+        if !matches!(gm.as_str(), "hpke_v1" | "mls_v1") {
+            return Err(bad("Choose a supported team key management mode"));
+        }
+        if gm == "mls_v1" && enc_mode == "none" {
+            return Err(coded(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "mode_mismatch",
+                "Turn on project encryption before enabling large-team group key management.",
+                json!({"mode": enc_mode}),
+            ));
+        }
+        group_mode = gm;
+    }
+    sqlx::query("update project_settings set retention_mode=$2, allow_compression=$3, group_key_mode=$4 where space_id=$1")
+        .bind(id)
+        .bind(&retention)
+        .bind(allow_comp)
+        .bind(&group_mode)
+        .execute(&mut *tx)
+        .await?;
+    audit(
+        &mut tx,
+        auth.identity_id,
+        "e2ee.policy_updated",
+        id,
+        json!({"retention_mode": retention, "allow_compression": allow_comp, "group_key_mode": group_mode}),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Json(json!({
+        "retention_mode": retention,
+        "allow_compression": allow_comp,
+        "group_key_mode": group_mode,
+    })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewSealedThread {
+    thread_kind: String,
+    commit_address: Option<String>,
+    document_id: Option<Uuid>,
+    node_id: Option<String>,
+    author_key: String,
+    /// Base64-encoded encrypted envelope (`Kind::Comment` or `Kind::Meta`).
+    sealed_body: String,
+}
+
+#[derive(Deserialize)]
+struct ThreadQuery {
+    thread_kind: Option<String>,
+    commit_address: Option<String>,
+    document_id: Option<Uuid>,
+    node_id: Option<String>,
+    limit: Option<i64>,
+}
+
+#[utoipa::path(post, path="/projects/{id}/e2ee/threads", params(("id"=Uuid,Path)), request_body=Value, security(("paseto"=[])), responses((status=201, description="Encrypted comment, issue, or review note stored; no plaintext", body=Value),(status=400, description="Invalid encrypted envelope"),(status=403, description="Active project contributor required")))]
+async fn threads_create(
+    State(s): State<AppState>,
+    auth: AuthContext,
+    Path(id): Path<Uuid>,
+    Json(input): Json<NewSealedThread>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    if !matches!(
+        input.thread_kind.as_str(),
+        "comment" | "issue" | "review_note"
+    ) {
+        return Err(bad("Choose comment, issue, or review_note"));
+    }
+    if let Some(addr) = &input.commit_address {
+        engine_core::shared_checkpoint::Address::try_from(addr.clone())
+            .map_err(|_| bad("Invalid version reference"))?;
+    }
+    if let Some(node) = &input.node_id {
+        if node.is_empty() || node.len() > 64 || node.chars().any(char::is_control) {
+            return Err(bad("Invalid item reference"));
+        }
+    }
+    let body_bytes = STANDARD
+        .decode(&input.sealed_body)
+        .map_err(|_| bad("Invalid encrypted note encoding"))?;
+    let (header, _) = engine_core::e2ee::seal::Header::parse(&body_bytes)
+        .map_err(|_| bad("Invalid encrypted note"))?;
+    if !matches!(
+        header.kind,
+        engine_core::e2ee::seal::Kind::Comment | engine_core::e2ee::seal::Kind::Meta
+    ) {
+        return Err(bad(
+            "Private project discussions must be sent as encrypted notes.",
+        ));
+    }
+
+    let mut tx = s.pool.begin().await?;
+    devices::account_lock(&mut tx, &auth).await?;
+    let role = projects::require(&mut tx, id, auth.identity_id).await?;
+    if role == "viewer" {
+        return Err(ApiError::Forbidden);
+    }
+    let (enc_mode, _) = mode(&mut tx, id).await?;
+    let current_epoch = effective_epoch(&mut tx, id).await?;
+    let (_, allow_compression) = retention_policy(&mut tx, id).await?;
+    if enc_mode == "none" {
+        return Err(coded(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "mode_mismatch",
+            "Private discussion threads are only available in private projects.",
+            json!({"mode": enc_mode}),
+        ));
+    }
+    if header.epoch as i64 > current_epoch {
+        return Err(bad(
+            "This note uses an access key version that has not been opened yet.",
+        ));
+    }
+    if !allow_compression && header.is_deflated() {
+        return Err(coded(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "compression_disabled",
+            "Compression is turned off for this private project.",
+            json!({"allow_compression": false}),
+        ));
+    }
+    own_key(&mut tx, auth.identity_id, &input.author_key).await?;
+    let log = replay(&mut tx, id).await?;
+    if !matches!(log.signer(&input.author_key), Some((who, _)) if who == auth.identity_id) {
+        return Err(ApiError::Forbidden);
+    }
+    if let Some(doc_id) = input.document_id {
+        let belongs: bool = sqlx::query_scalar(
+            "select exists(select 1 from document where id=$1 and deleted_at is null and document_project(id)=$2)",
+        )
+        .bind(doc_id)
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !belongs {
+            return Err(bad("That file does not belong to this project"));
+        }
+    }
+    budget(&mut tx, id, body_bytes.len()).await?;
+    let thread_id: Uuid = sqlx::query_scalar(
+        "insert into project_sealed_thread(project_id,thread_kind,commit_address,document_id,node_id,author_id,author_key,epoch,sealed_body) values($1,$2,$3,$4,$5,$6,$7,$8,$9) returning id",
+    )
+    .bind(id)
+    .bind(&input.thread_kind)
+    .bind(&input.commit_address)
+    .bind(input.document_id)
+    .bind(&input.node_id)
+    .bind(auth.identity_id)
+    .bind(&input.author_key)
+    .bind(header.epoch as i32)
+    .bind(&body_bytes)
+    .fetch_one(&mut *tx)
+    .await?;
+    audit(
+        &mut tx,
+        auth.identity_id,
+        "e2ee.thread_created",
+        id,
+        json!({"thread": thread_id, "kind": input.thread_kind}),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({"id": thread_id, "thread_kind": input.thread_kind, "epoch": header.epoch})),
+    ))
+}
+
+#[utoipa::path(get, path="/projects/{id}/e2ee/threads", params(("id"=Uuid,Path),("thread_kind"=Option<String>,Query),("commit_address"=Option<String>,Query),("document_id"=Option<Uuid>,Query),("node_id"=Option<String>,Query),("limit"=Option<i64>,Query)), security(("paseto"=[]),("device_session"=["history:read"])), responses((status=200, description="Encrypted discussions, issues, and review notes; opaque ciphertext only", body=Value)))]
+async fn threads_list(
+    State(s): State<AppState>,
+    auth: ProjectAuth<HistoryRead>,
+    Path(id): Path<Uuid>,
+    Query(q): Query<ThreadQuery>,
+) -> Result<Json<Value>, ApiError> {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    let limit = q.limit.unwrap_or(100).clamp(1, PAGE);
+    let mut db = s.pool.acquire().await?;
+    projects::require(&mut db, id, auth.identity_id).await?;
+    #[allow(clippy::type_complexity)]
+    let rows: Vec<(
+        Uuid,
+        String,
+        Option<String>,
+        Option<Uuid>,
+        Option<String>,
+        Uuid,
+        String,
+        i32,
+        Vec<u8>,
+        chrono::DateTime<chrono::Utc>,
+    )> = sqlx::query_as(
+        "select id,thread_kind,commit_address,document_id,node_id,author_id,author_key,epoch,sealed_body,created_at \
+         from project_sealed_thread \
+         where project_id=$1 \
+           and ($2::text is null or thread_kind=$2) \
+           and ($3::text is null or commit_address=$3) \
+           and ($4::uuid is null or document_id=$4) \
+           and ($5::text is null or node_id=$5) \
+         order by created_at asc, id asc limit $6",
+    )
+    .bind(id)
+    .bind(&q.thread_kind)
+    .bind(&q.commit_address)
+    .bind(q.document_id)
+    .bind(&q.node_id)
+    .bind(limit)
+    .fetch_all(&mut *db)
+    .await?;
+    let items: Vec<Value> = rows
+        .into_iter()
+        .map(
+            |(tid, kind, commit_addr, doc_id, node_id, author_id, author_key, epoch, body, at)| {
+                json!({
+                    "id": tid,
+                    "thread_kind": kind,
+                    "commit_address": commit_addr,
+                    "document_id": doc_id,
+                    "node_id": node_id,
+                    "author_id": author_id,
+                    "author_key": author_key,
+                    "epoch": epoch,
+                    "sealed_body": STANDARD.encode(body),
+                    "created_at": at,
+                })
+            },
+        )
+        .collect();
+    Ok(Json(json!({"items": items})))
+}
+
+// --- Blind MLS Delivery Service (RFC 9420 TreeKEM, Phase 4) ------------------------------
+// The service verifies Ed25519 signer membership and strictly monotonic epoch ordering;
+// it never sees any group key, path secret, or Welcome plaintext.
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PublishKeyPackage {
+    key_package: engine_core::e2ee::mls::KeyPackage,
+}
+
+#[utoipa::path(post, path="/projects/{id}/e2ee/mls/key-packages", params(("id"=Uuid,Path)), request_body=Value, security(("paseto"=[])), responses((status=201, description="Signed member key package stored for asynchronous team invitations", body=Value),(status=400, description="Invalid key package or signature"),(status=403, description="Active project member required")))]
+async fn mls_key_package_publish(
+    State(s): State<AppState>,
+    auth: AuthContext,
+    Path(id): Path<Uuid>,
+    Json(input): Json<PublishKeyPackage>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let kp = &input.key_package;
+    if kp.project != id || kp.identity != auth.identity_id {
+        return Err(bad(
+            "This key package does not match your account or project.",
+        ));
+    }
+    kp.verify().map_err(refused)?;
+    let pkg_hash = hex::encode(kp.hash().map_err(refused)?);
+    let body = serde_json::to_vec(kp).map_err(|e| ApiError::Internal(e.to_string()))?;
+
+    let mut tx = s.pool.begin().await?;
+    devices::account_lock(&mut tx, &auth).await?;
+    projects::require(&mut tx, id, auth.identity_id).await?;
+    let (enc_mode, _) = mode(&mut tx, id).await?;
+    if enc_mode == "none" {
+        return Err(coded(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "mode_mismatch",
+            "Group key delivery is only available for private projects.",
+            json!({"mode": enc_mode}),
+        ));
+    }
+    own_key(&mut tx, auth.identity_id, &kp.signing_key).await?;
+    let log = replay(&mut tx, id).await?;
+    if !matches!(log.signer(&kp.signing_key), Some((who, _)) if who == auth.identity_id) {
+        return Err(ApiError::Forbidden);
+    }
+    budget(&mut tx, id, body.len()).await?;
+    let pkg_id: Option<Uuid> = sqlx::query_scalar(
+        "insert into project_mls_key_package(project_id,identity_id,signing_key,init_key,package_hash,body) values($1,$2,$3,$4,$5,$6) on conflict do nothing returning id",
+    )
+    .bind(id)
+    .bind(auth.identity_id)
+    .bind(&kp.signing_key)
+    .bind(&kp.init_key)
+    .bind(&pkg_hash)
+    .bind(&body)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let pkg_id = pkg_id.ok_or_else(|| ApiError::Conflict {
+        reason: "This key package was already uploaded.".into(),
+    })?;
+    audit(
+        &mut tx,
+        auth.identity_id,
+        "e2ee.mls_key_package_published",
+        id,
+        json!({"package_id": pkg_id}),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({"id": pkg_id, "package_hash": pkg_hash})),
+    ))
+}
+
+#[derive(Deserialize)]
+struct MlsKeyPackageQuery {
+    identity_id: Option<Uuid>,
+    limit: Option<i64>,
+}
+
+#[utoipa::path(get, path="/projects/{id}/e2ee/mls/key-packages", params(("id"=Uuid,Path),("identity_id"=Option<Uuid>,Query),("limit"=Option<i64>,Query)), security(("paseto"=[]),("device_session"=["history:read"])), responses((status=200, description="Available unconsumed member key packages", body=Value)))]
+async fn mls_key_package_list(
+    State(s): State<AppState>,
+    auth: ProjectAuth<HistoryRead>,
+    Path(id): Path<Uuid>,
+    Query(q): Query<MlsKeyPackageQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let limit = q.limit.unwrap_or(100).clamp(1, PAGE);
+    let mut db = s.pool.acquire().await?;
+    projects::require(&mut db, id, auth.identity_id).await?;
+    type MlsKeyPackageRow = (Uuid, Uuid, String, Vec<u8>, chrono::DateTime<chrono::Utc>);
+    let rows: Vec<MlsKeyPackageRow> = sqlx::query_as(
+        "select id,identity_id,package_hash,body,created_at from project_mls_key_package \
+         where project_id=$1 and consumed_at is null and ($2::uuid is null or identity_id=$2) \
+         order by created_at asc, id asc limit $3",
+    )
+    .bind(id)
+    .bind(q.identity_id)
+    .bind(limit)
+    .fetch_all(&mut *db)
+    .await?;
+    let items: Vec<Value> = rows
+        .into_iter()
+        .map(|(pid, ident, hash, body, at)| {
+            json!({
+                "id": pid,
+                "identity_id": ident,
+                "package_hash": hash,
+                "key_package": serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null),
+                "created_at": at,
+            })
+        })
+        .collect();
+    Ok(Json(json!({"items": items})))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AppendMlsCommit {
+    commit: engine_core::e2ee::mls::MlsCommit,
+    #[serde(default)]
+    welcomes: Vec<engine_core::e2ee::mls::MlsWelcome>,
+}
+
+#[utoipa::path(post, path="/projects/{id}/e2ee/mls/commits", params(("id"=Uuid,Path)), request_body=Value, security(("paseto"=[])), responses((status=201, description="Signed group key update stored in strict order; no secrets seen", body=Value),(status=400, description="Invalid commit or welcome"),(status=403, description="Active member required"),(status=409, description="Out-of-order group key update")))]
+async fn mls_commit_append(
+    State(s): State<AppState>,
+    auth: AuthContext,
+    Path(id): Path<Uuid>,
+    Json(input): Json<AppendMlsCommit>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let commit = &input.commit;
+    if commit.project != id {
+        return Err(bad("This group key update belongs to another project."));
+    }
+    commit.verify().map_err(refused)?;
+    let commit_hash = hex::encode(commit.hash().map_err(refused)?);
+    if input.welcomes.len() > MAX_GRANTS_PER_REQUEST {
+        return Err(bad("Too many member invitations in one update."));
+    }
+    let mut consumed_init_keys = Vec::new();
+    let mut seen_init_keys = BTreeSet::new();
+    for p in &commit.proposals {
+        if let engine_core::e2ee::mls::Proposal::Add { key_package } = p {
+            if key_package.project != id {
+                return Err(bad("Added member key package belongs to another project."));
+            }
+            if !seen_init_keys.insert(key_package.init_key.clone()) {
+                return Err(bad("Duplicate key package in group key update."));
+            }
+            consumed_init_keys.push(key_package.init_key.clone());
+        }
+    }
+    for w in &input.welcomes {
+        w.verify().map_err(refused)?;
+        if w.project != id
+            || w.group_id != commit.group_id
+            || w.epoch != commit.epoch
+            || w.sender_key != commit.signer_key
+        {
+            return Err(bad(
+                "Member invitation does not match this group key update.",
+            ));
+        }
+    }
+
+    let mut tx = s.pool.begin().await?;
+    devices::account_lock(&mut tx, &auth).await?;
+    let role = projects::lock(&mut tx, id, auth.identity_id).await?;
+    if !matches!(role.as_str(), "owner" | "manager") {
+        return Err(ApiError::Forbidden);
+    }
+    let (enc_mode, _) = mode(&mut tx, id).await?;
+    if enc_mode == "none" {
+        return Err(coded(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "mode_mismatch",
+            "Group key updates are only available for private projects.",
+            json!({"mode": enc_mode}),
+        ));
+    }
+    let group_key_mode: String =
+        sqlx::query_scalar("select group_key_mode from project_settings where space_id=$1")
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+    if group_key_mode != "mls_v1" {
+        return Err(coded(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "mode_mismatch",
+            "Enable large-team group key management in project policy before committing group key updates.",
+            json!({"group_key_mode": group_key_mode}),
+        ));
+    }
+    own_key(&mut tx, auth.identity_id, &commit.signer_key).await?;
+    let log = replay(&mut tx, id).await?;
+    if !matches!(log.signer(&commit.signer_key), Some((who, r)) if who == auth.identity_id && matches!(r, "owner" | "manager"))
+    {
+        return Err(ApiError::Forbidden);
+    }
+    for w in &input.welcomes {
+        if !log.members.contains_key(&w.recipient_identity)
+            || server_role(&mut tx, id, w.recipient_identity)
+                .await?
+                .is_none()
+        {
+            return Err(bad(
+                "Member invitation recipient is not an active member of this project.",
+            ));
+        }
+    }
+
+    // Strict monotonic epoch, group_id, and previous commit hash check before DB trigger.
+    let latest: Option<(i64, String, Uuid)> = sqlx::query_as(
+        "select epoch,commit_hash,group_id from project_mls_commit where project_id=$1 order by epoch desc limit 1",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let expected_epoch = latest.as_ref().map_or(1u64, |(e, _, _)| *e as u64 + 1);
+    let expected_prev = latest.as_ref().map(|(_, h, _)| h.as_str());
+    if let Some((_, _, existing_group_id)) = &latest {
+        if commit.group_id != *existing_group_id {
+            return Err(bad(
+                "This group key update targets a different group than the active project group.",
+            ));
+        }
+    }
+    if commit.epoch != expected_epoch || commit.prev_commit_hash.as_deref() != expected_prev {
+        return Err(coded(
+            StatusCode::CONFLICT,
+            "mls_epoch_conflict",
+            "Another team member updated the group keys first. Refresh and try again.",
+            json!({"expected_epoch": expected_epoch, "expected_prev_commit_hash": expected_prev}),
+        ));
+    }
+
+    let commit_body = serde_json::to_vec(commit).map_err(|e| ApiError::Internal(e.to_string()))?;
+    let mut welcome_bodies = Vec::new();
+    let mut adding_bytes = commit_body.len();
+    for w in &input.welcomes {
+        let w_body = serde_json::to_vec(w).map_err(|e| ApiError::Internal(e.to_string()))?;
+        adding_bytes = adding_bytes.saturating_add(w_body.len());
+        welcome_bodies.push(w_body);
+    }
+    budget(&mut tx, id, adding_bytes).await?;
+
+    sqlx::query(
+        "insert into project_mls_commit(project_id,group_id,epoch,commit_hash,prev_commit_hash,signer_key,body) values($1,$2,$3,$4,$5,$6,$7)",
+    )
+    .bind(id)
+    .bind(commit.group_id)
+    .bind(commit.epoch as i64)
+    .bind(&commit_hash)
+    .bind(&commit.prev_commit_hash)
+    .bind(&commit.signer_key)
+    .bind(&commit_body)
+    .execute(&mut *tx)
+    .await?;
+
+    for (w, w_body) in input.welcomes.iter().zip(welcome_bodies.iter()) {
+        sqlx::query(
+            "insert into project_mls_welcome(project_id,epoch,recipient_identity,recipient_key,sender_key,body) values($1,$2,$3,$4,$5,$6)",
+        )
+        .bind(id)
+        .bind(w.epoch as i64)
+        .bind(w.recipient_identity)
+        .bind(&w.recipient_key)
+        .bind(&w.sender_key)
+        .bind(w_body)
+        .execute(&mut *tx)
+        .await?;
+    }
+    if !consumed_init_keys.is_empty() {
+        let res = sqlx::query(
+            "update project_mls_key_package set consumed_at=now() where project_id=$1 and init_key=any($2) and consumed_at is null",
+        )
+        .bind(id)
+        .bind(&consumed_init_keys)
+        .execute(&mut *tx)
+        .await?;
+        if res.rows_affected() != consumed_init_keys.len() as u64 {
+            return Err(coded(
+                StatusCode::CONFLICT,
+                "mls_key_package_unavailable",
+                "One or more member key packages were already used or do not exist. Fetch fresh key packages and try again.",
+                json!({"expected": consumed_init_keys.len(), "consumed": res.rows_affected()}),
+            ));
+        }
+    }
+    audit(
+        &mut tx,
+        auth.identity_id,
+        "e2ee.mls_commit_appended",
+        id,
+        json!({"epoch": commit.epoch, "commit_hash": commit_hash, "welcomes": input.welcomes.len()}),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(
+            json!({"epoch": commit.epoch, "commit_hash": commit_hash, "welcomes": input.welcomes.len()}),
+        ),
+    ))
+}
+
+#[derive(Deserialize)]
+struct MlsCommitQuery {
+    after_epoch: Option<i64>,
+    limit: Option<i64>,
+}
+
+#[utoipa::path(get, path="/projects/{id}/e2ee/mls/commits", params(("id"=Uuid,Path),("after_epoch"=Option<i64>,Query),("limit"=Option<i64>,Query)), security(("paseto"=[]),("device_session"=["history:read"])), responses((status=200, description="Ordered group key updates", body=Value)))]
+async fn mls_commit_list(
+    State(s): State<AppState>,
+    auth: ProjectAuth<HistoryRead>,
+    Path(id): Path<Uuid>,
+    Query(q): Query<MlsCommitQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let limit = q.limit.unwrap_or(64).clamp(1, PAGE);
+    let mut db = s.pool.acquire().await?;
+    projects::require(&mut db, id, auth.identity_id).await?;
+    let rows: Vec<(i64, String, Vec<u8>, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(
+        "select epoch,commit_hash,body,created_at from project_mls_commit \
+         where project_id=$1 and epoch>$2 order by epoch asc limit $3",
+    )
+    .bind(id)
+    .bind(q.after_epoch.unwrap_or(0))
+    .bind(limit)
+    .fetch_all(&mut *db)
+    .await?;
+    let more = rows.len() as i64 == limit;
+    let items: Vec<Value> = rows
+        .into_iter()
+        .map(|(epoch, hash, body, at)| {
+            json!({
+                "epoch": epoch,
+                "commit_hash": hash,
+                "commit": serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null),
+                "created_at": at,
+            })
+        })
+        .collect();
+    Ok(Json(json!({"items": items, "more": more})))
+}
+
+#[derive(Deserialize)]
+struct MlsWelcomeQuery {
+    recipient_key: Option<String>,
+    after_epoch: Option<i64>,
+    limit: Option<i64>,
+}
+
+#[utoipa::path(get, path="/projects/{id}/e2ee/mls/welcomes", params(("id"=Uuid,Path),("recipient_key"=Option<String>,Query),("after_epoch"=Option<i64>,Query),("limit"=Option<i64>,Query)), security(("paseto"=[]),("device_session"=["history:read"])), responses((status=200, description="Encrypted group invitations addressed to the caller", body=Value)))]
+async fn mls_welcome_list(
+    State(s): State<AppState>,
+    auth: ProjectAuth<HistoryRead>,
+    Path(id): Path<Uuid>,
+    Query(q): Query<MlsWelcomeQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let limit = q.limit.unwrap_or(64).clamp(1, PAGE);
+    let mut db = s.pool.acquire().await?;
+    projects::require(&mut db, id, auth.identity_id).await?;
+    type MlsWelcomeRow = (Uuid, i64, String, Vec<u8>, chrono::DateTime<chrono::Utc>);
+    let rows: Vec<MlsWelcomeRow> = sqlx::query_as(
+        "select id,epoch,recipient_key,body,created_at from project_mls_welcome \
+         where project_id=$1 and recipient_identity=$2 \
+           and ($3::text is null or recipient_key=$3) \
+           and epoch>$4 \
+         order by epoch asc, created_at asc limit $5",
+    )
+    .bind(id)
+    .bind(auth.identity_id)
+    .bind(&q.recipient_key)
+    .bind(q.after_epoch.unwrap_or(0))
+    .bind(limit)
+    .fetch_all(&mut *db)
+    .await?;
+    let items: Vec<Value> = rows
+        .into_iter()
+        .map(|(wid, epoch, rk, body, at)| {
+            json!({
+                "id": wid,
+                "epoch": epoch,
+                "recipient_key": rk,
+                "welcome": serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null),
+                "created_at": at,
+            })
+        })
+        .collect();
+    Ok(Json(json!({"items": items})))
+}
+
+#[utoipa::path(get, path="/documents/{id}/e2ee", params(("id"=Uuid,Path)), security(("paseto"=[])), responses((status=200, description="Document encryption status, keyed-ledger status and owning project mode; no content", body=Value)))]
+async fn document_status(
+    State(s): State<AppState>,
+    auth: AuthContext,
+    Path(id): Path<Uuid>,
+) -> Result<Json<Value>, ApiError> {
+    let mut db = s.pool.acquire().await?;
+    crate::access::require_member(&mut db, id, auth.identity_id).await?;
+    type DocumentStatusRow = (String, bool, Option<Uuid>, Option<String>, Option<String>);
+    let row: Option<DocumentStatusRow> = sqlx::query_as(
+        "select d.encryption, exists(select 1 from document_storage ds where ds.document_id=d.id and ds.block_hash_key='keyed'), document_project(d.id), (select p.encryption_mode from project_settings p where p.space_id=document_project(d.id)), (select p.retention_mode from project_settings p where p.space_id=document_project(d.id)) from document d where d.id=$1 and d.deleted_at is null",
+    )
+    .bind(id)
+    .fetch_optional(&mut *db)
+    .await?;
+    let (encryption, keyed_ledger, project_id, project_mode, retention_mode) =
+        row.ok_or(ApiError::NotFound)?;
+    let encrypted = encryption == "sealed"
+        || keyed_ledger
+        || project_mode.as_deref().is_some_and(|m| m != "none")
+        || retention_mode.as_deref() == Some("zk_delta_only");
+    Ok(Json(json!({
+        "document": id,
+        "encryption": encryption,
+        "keyed_ledger": keyed_ledger,
+        "project_id": project_id,
+        "project_encryption_mode": project_mode.unwrap_or_else(|| "none".into()),
+        "retention_mode": retention_mode.unwrap_or_else(|| "standard".into()),
+        "encrypted": encrypted,
+    })))
+}
+
 #[derive(utoipa::OpenApi)]
 #[openapi(paths(
     capabilities,
@@ -1270,6 +2111,15 @@ async fn connector_grants(
     grants_add,
     document_create,
     complete,
+    set_policy,
+    threads_create,
+    threads_list,
+    mls_key_package_publish,
+    mls_key_package_list,
+    mls_commit_append,
+    mls_commit_list,
+    mls_welcome_list,
+    document_status,
     legacy_erasure_request,
     legacy_erasure_list,
     legacy_erasure_confirm,
@@ -1277,29 +2127,84 @@ async fn connector_grants(
 ))]
 pub struct E2eeApi;
 
-/// The mode rules of a staged or published commit (protocol 4.3 and 4.7). Returns whether
-/// the commit is sealed: then every file is a sealed document, the epoch exists and the
-/// membership head is an entry of the project's log. A plaintext project refuses sealed
-/// commits and an encrypted one refuses plaintext commits.
+/// Verified encryption mode of a staged or published project commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CommitKind {
+    Plaintext,
+    SealedV4,
+    ZkDeltaV5 { epoch: u32, allow_compression: bool },
+}
+
+/// The mode rules of a staged or published commit (protocol 4.3, 4.7 and v5 delta-only).
+/// A plaintext project refuses encrypted commits; an encrypted project refuses plaintext
+/// commits; a local-only private project accepts only v5 encrypted delta commits.
 pub(crate) async fn check_commit(
     tx: &mut Transaction<'_, Postgres>,
     project: Uuid,
     commit: &engine_core::repository::Commit,
-) -> Result<bool, ApiError> {
+) -> Result<CommitKind, ApiError> {
     let (current_mode, epoch) = mode(tx, project).await?;
-    let sealed = commit.sealed.as_deref();
-    let mismatch = || {
+    let (retention, allow_compression) = retention_policy(tx, project).await?;
+    let mismatch = |reason: &str| {
         coded(
             StatusCode::UNPROCESSABLE_ENTITY,
             "mode_mismatch",
-            "An encrypted project takes only sealed (version 4) commits, and a plaintext project refuses them",
-            json!({"mode": current_mode}),
+            reason,
+            json!({"mode": current_mode, "retention_mode": retention}),
         )
     };
-    let Some(sealed) = sealed else {
+    if let Some(zk) = commit.zk_delta.as_deref() {
+        if current_mode == "none" {
+            return Err(mismatch(
+                "This project is not private and does not accept encrypted change commits.",
+            ));
+        }
+        let max_epoch = effective_epoch(tx, project).await?;
+        if zk.epoch as i64 > max_epoch {
+            return Err(bad(
+                "This commit uses an access key version that has not been opened yet.",
+            ));
+        }
+        let known: bool = sqlx::query_scalar(
+            "select exists(select 1 from project_e2ee_log where project_id=$1 and entry_hash=$2)",
+        )
+        .bind(project)
+        .bind(&zk.membership_head)
+        .fetch_one(&mut **tx)
+        .await?;
+        if !known {
+            return Err(bad(
+                "This commit references a membership record that is not in this project.",
+            ));
+        }
+        let docs: Vec<Uuid> = commit.files.values().map(|f| f.document.0).collect();
+        let all: i64 = sqlx::query_scalar(
+            "select count(*) from document where id=any($1) and encryption='sealed'",
+        )
+        .bind(&docs)
+        .fetch_one(&mut **tx)
+        .await?;
+        if all != docs.len() as i64 {
+            return Err(mismatch(
+                "Every file in a private project commit must be marked private.",
+            ));
+        }
+        return Ok(CommitKind::ZkDeltaV5 {
+            epoch: zk.epoch,
+            allow_compression,
+        });
+    }
+    if retention == "zk_delta_only" {
+        return Err(mismatch(
+            "Original files stay on your computer only in this private project; only encrypted change commits are accepted.",
+        ));
+    }
+    let Some(sealed) = commit.sealed.as_deref() else {
         // A migrating project still reads its legacy plaintext files; new writes are sealed.
         if current_mode == "sealed" {
-            return Err(mismatch());
+            return Err(mismatch(
+                "This private project accepts only encrypted commits.",
+            ));
         }
         let docs: Vec<Uuid> = commit.files.values().map(|f| f.document.0).collect();
         let any_sealed: bool = sqlx::query_scalar(
@@ -1309,16 +2214,22 @@ pub(crate) async fn check_commit(
         .fetch_one(&mut **tx)
         .await?;
         return if any_sealed {
-            Err(mismatch())
+            Err(mismatch(
+                "A private file cannot be updated by a standard unencrypted commit.",
+            ))
         } else {
-            Ok(false)
+            Ok(CommitKind::Plaintext)
         };
     };
     if current_mode == "none" {
-        return Err(mismatch());
+        return Err(mismatch(
+            "This project is not private and does not accept encrypted commits.",
+        ));
     }
     if sealed.epoch as i64 > epoch as i64 {
-        return Err(bad("The commit names an epoch that is not open yet"));
+        return Err(bad(
+            "This commit uses an access key version that has not been opened yet.",
+        ));
     }
     let known: bool = sqlx::query_scalar(
         "select exists(select 1 from project_e2ee_log where project_id=$1 and entry_hash=$2)",
@@ -1329,7 +2240,7 @@ pub(crate) async fn check_commit(
     .await?;
     if !known {
         return Err(bad(
-            "The commit names a membership head that is not in this project's log",
+            "This commit references a membership record that is not in this project.",
         ));
     }
     let docs: Vec<Uuid> = commit.files.values().map(|f| f.document.0).collect();
@@ -1340,28 +2251,36 @@ pub(crate) async fn check_commit(
     .fetch_one(&mut **tx)
     .await?;
     if all != docs.len() as i64 {
-        return Err(mismatch());
+        return Err(mismatch(
+            "Every file in a private project commit must be marked private.",
+        ));
     }
-    Ok(true)
+    Ok(CommitKind::SealedV4)
 }
 
 /// The matrix feature a document route needs plaintext for, by the path after
 /// `/documents/{id}` (or `/connector/documents/{id}`); `None` for routes that work on sealed
-/// files (members, connector grants, storage, the e2ee routes) or that a sealed file never
-/// reaches with content.
-fn feature_for(connector: bool, rest: &str) -> Option<&'static str> {
+/// files (members, metadata, people, policy, owner, storage, e2ee, verify, relay, manifest).
+fn feature_for(connector: bool, method: &axum::http::Method, rest: &str) -> Option<&'static str> {
     let first = rest.split('/').nth(1).unwrap_or("");
     if connector {
         return (!matches!(first, "e2ee" | "storage" | "relay" | "manifest"))
             .then_some("office_google_addins");
     }
+    if first.is_empty() {
+        return (*method == axum::http::Method::GET).then_some("server_diff");
+    }
     Some(match first {
         "ops" | "batch" | "proposals" | "deploy" | "conflicts" => "web_block_edit",
         "drafts" if rest.ends_with("/sync") => "server_merge",
         "drafts" | "draft" => "drafts_autosave",
-        "structure" | "state" | "history-points" | "compare" => "server_diff",
+        "structure" | "state" | "history-points" | "compare" | "node" | "events"
+        | "checkpoints" | "snapshot" => "server_diff",
         "change-requests" => "server_review_rendering",
-        "versions" => "server_restore",
+        "versions" | "history-recovery" => "server_restore",
+        "uploads" | "imports" => "import",
+        "export.docx" => "download_export",
+        "discussions" => "comments",
         "copies" | "similarity" => "similarity",
         "public" | "public-view" | "publish" => "public_links",
         "provenance" | "nodes" => "office_google_addins",
@@ -1369,15 +2288,66 @@ fn feature_for(connector: bool, rest: &str) -> Option<&'static str> {
     })
 }
 
-/// Middleware: a request to a plaintext-only route of a sealed file gets
-/// `422 encrypted_project` with the feature and the alternative, before any handler runs.
+/// The matrix feature a project-scoped route needs plaintext for, by the path after
+/// `/projects/{id}`; `None` for routes that operate on ciphertext or identifiers only.
+fn project_feature_for(rest: &str) -> Option<&'static str> {
+    let mut parts = rest.split('/');
+    let first = parts.nth(1).unwrap_or("");
+    match first {
+        "issues" | "labels" => Some("project_issues"),
+        "agent-memory" | "agent-sessions" => Some("agent_reads"),
+        "agent" if matches!(parts.next(), Some("sessions" | "memory")) => Some("agent_reads"),
+        _ => None,
+    }
+}
+
+fn has_auth_credentials(headers: &axum::http::HeaderMap) -> bool {
+    let has_auth = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| !v.trim().is_empty());
+    let has_cookie = headers
+        .get(axum::http::header::COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| !v.trim().is_empty());
+    has_auth || has_cookie
+}
+
+/// Middleware: a request to a plaintext-only route of a sealed file, keyed-ledger file, or
+/// encrypted project gets `422 encrypted_project` with the feature and the alternative,
+/// before any handler runs. Unauthenticated requests pass through so normal auth middleware
+/// returns `401` without leaking project/document existence or encryption status.
 pub(crate) async fn guard(
     State(pool): State<sqlx::PgPool>,
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
+    if !has_auth_credentials(request.headers()) {
+        return next.run(request).await;
+    }
+    let method = request.method().clone();
     let path = request.uri().path();
+    if let Some(tail) = path.strip_prefix("/projects/") {
+        let (id, rest) = tail.split_at(tail.find('/').unwrap_or(tail.len()));
+        if id.contains('%') {
+            return bad("A project id is never percent-encoded").into_response();
+        }
+        let (Ok(id), Some(feature)) = (id.parse::<Uuid>(), project_feature_for(rest)) else {
+            return next.run(request).await;
+        };
+        match sqlx::query_scalar::<_, bool>(
+            "select encryption_mode<>'none' or retention_mode='zk_delta_only' from project_settings where space_id=$1",
+        )
+        .bind(id)
+        .fetch_optional(&pool)
+        .await
+        {
+            Ok(Some(true)) => return encrypted_project(feature).into_response(),
+            Ok(_) => return next.run(request).await,
+            Err(e) => return ApiError::from(e).into_response(),
+        }
+    }
     let (connector, tail) = match path.strip_prefix("/connector/documents/") {
         Some(t) => (true, t),
         None => match path.strip_prefix("/documents/") {
@@ -1390,16 +2360,150 @@ pub(crate) async fn guard(
     if id.contains('%') {
         return bad("A document id is never percent-encoded").into_response();
     }
-    let (Ok(id), Some(feature)) = (id.parse::<Uuid>(), feature_for(connector, rest)) else {
+    let (Ok(id), Some(feature)) = (id.parse::<Uuid>(), feature_for(connector, &method, rest))
+    else {
         return next.run(request).await;
     };
-    match sqlx::query_scalar::<_, bool>("select encryption='sealed' from document where id=$1")
-        .bind(id)
-        .fetch_optional(&pool)
-        .await
+    match sqlx::query_scalar::<_, bool>(
+        "select d.encryption='sealed' or exists(select 1 from document_storage s where s.document_id=d.id and s.block_hash_key='keyed') or exists(select 1 from project_settings p where p.space_id=document_project(d.id) and (p.encryption_mode<>'none' or p.retention_mode='zk_delta_only')) from document d where d.id=$1",
+    )
+    .bind(id)
+    .fetch_optional(&pool)
+    .await
     {
         Ok(Some(true)) => encrypted_project(feature).into_response(),
         Ok(_) => next.run(request).await,
         Err(e) => ApiError::from(e).into_response(),
+    }
+}
+
+#[cfg(test)]
+mod guard_tests {
+    use super::*;
+    use axum::http::Method;
+
+    #[test]
+    fn plaintext_document_routes_are_guarded_while_sealed_metadata_routes_stay_open() {
+        for (method, rest, expected) in [
+            (Method::GET, "", Some("server_diff")),
+            (Method::GET, "/", Some("server_diff")),
+            (Method::GET, "/events", Some("server_diff")),
+            (
+                Method::GET,
+                "/node/01JABCDEFGHJKMNPQRSTVWXYZ0",
+                Some("server_diff"),
+            ),
+            (Method::GET, "/checkpoints/5/nodes", Some("server_diff")),
+            (Method::GET, "/snapshot/abc", Some("server_diff")),
+            (Method::POST, "/uploads", Some("import")),
+            (Method::GET, "/uploads/123", Some("import")),
+            (Method::POST, "/imports", Some("import")),
+            (Method::GET, "/export.docx", Some("download_export")),
+            (Method::POST, "/history-recovery", Some("server_restore")),
+            (Method::GET, "/discussions", Some("comments")),
+            (Method::POST, "/discussions/t1", Some("comments")),
+            // Existing guarded routes preserved verbatim:
+            (Method::GET, "/structure", Some("server_diff")),
+            (Method::POST, "/ops/field-edit", Some("web_block_edit")),
+            (Method::POST, "/batch", Some("web_block_edit")),
+            (Method::GET, "/versions", Some("server_restore")),
+            (Method::POST, "/drafts", Some("drafts_autosave")),
+            (Method::POST, "/drafts/1/sync", Some("server_merge")),
+            (
+                Method::GET,
+                "/change-requests",
+                Some("server_review_rendering"),
+            ),
+            (Method::GET, "/copies", Some("similarity")),
+            // Legitimate non-content / sealed routes stay open:
+            (Method::GET, "/e2ee", None),
+            (Method::POST, "/e2ee/legacy-erasure", None),
+            (Method::GET, "/storage", None),
+            (Method::POST, "/storage", None),
+            (Method::GET, "/members", None),
+            (Method::POST, "/metadata", None),
+            (Method::GET, "/people", None),
+            (Method::POST, "/policy", None),
+            (Method::POST, "/owner", None),
+            (Method::GET, "/verify", None),
+            (Method::GET, "/merkle-proof/1", None),
+        ] {
+            assert_eq!(
+                feature_for(false, &method, rest),
+                expected,
+                "{method} {rest}"
+            );
+        }
+        // Connector routes preserve e2ee, storage, relay, manifest; guard everything else.
+        for allowed in ["/e2ee/grants", "/storage", "/relay", "/manifest"] {
+            assert_eq!(feature_for(true, &Method::GET, allowed), None, "{allowed}");
+        }
+        assert_eq!(
+            feature_for(true, &Method::GET, "/checkpoint"),
+            Some("office_google_addins")
+        );
+        assert_eq!(
+            feature_for(true, &Method::POST, "/uploads"),
+            Some("office_google_addins")
+        );
+    }
+
+    #[test]
+    fn plaintext_project_routes_are_guarded_without_blocking_e2ee_or_history() {
+        assert_eq!(project_feature_for("/issues"), Some("project_issues"));
+        assert_eq!(
+            project_feature_for("/issues/1/comments"),
+            Some("project_issues")
+        );
+        assert_eq!(project_feature_for("/labels"), Some("project_issues"));
+        assert_eq!(project_feature_for("/agent/sessions"), Some("agent_reads"));
+        assert_eq!(
+            project_feature_for("/agent/sessions/abc/turns"),
+            Some("agent_reads")
+        );
+        assert_eq!(project_feature_for("/agent/memory"), Some("agent_reads"));
+        assert_eq!(project_feature_for("/agent-memory"), Some("agent_reads"));
+        assert_eq!(
+            project_feature_for("/agent-sessions/abc/verify"),
+            Some("agent_reads")
+        );
+        for allowed in [
+            "/e2ee",
+            "/e2ee/epochs",
+            "/staging/objects",
+            "/staging/commits",
+            "/history/commits",
+            "/history/refs",
+            "/history/reviews",
+            "/star",
+            "/storage",
+        ] {
+            assert_eq!(project_feature_for(allowed), None, "{allowed}");
+        }
+    }
+
+    #[test]
+    fn guard_requires_auth_credentials_before_checking_encryption_status() {
+        let mut headers = axum::http::HeaderMap::new();
+        assert!(!has_auth_credentials(&headers));
+
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            axum::http::HeaderValue::from_static("   "),
+        );
+        assert!(!has_auth_credentials(&headers));
+
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            axum::http::HeaderValue::from_static("Bearer token"),
+        );
+        assert!(has_auth_credentials(&headers));
+
+        let mut cookie_headers = axum::http::HeaderMap::new();
+        cookie_headers.insert(
+            axum::http::header::COOKIE,
+            axum::http::HeaderValue::from_static("session=abc"),
+        );
+        assert!(has_auth_credentials(&cookie_headers));
     }
 }

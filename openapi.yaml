@@ -2174,6 +2174,25 @@ paths:
           description: Only the contributor can withdraw
         '409':
           description: Already closed, or an unsent draft that is not an AI agent's
+  /documents/{id}/e2ee:
+    get:
+      tags: []
+      operationId: document_status
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Document encryption status, keyed-ledger status and owning project mode; no content
+          content:
+            application/json:
+              schema: {}
+      security:
+      - paseto: []
   /documents/{id}/e2ee/legacy-erasure:
     post:
       tags: []
@@ -6014,6 +6033,271 @@ paths:
           description: Refused by a rule
         '409':
           description: The log moved; fetch and re-sign
+      security:
+      - paseto: []
+  /projects/{id}/e2ee/mls/commits:
+    get:
+      tags: []
+      operationId: mls_commit_list
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: after_epoch
+        in: query
+        required: false
+        schema:
+          type: integer
+          format: int64
+      - name: limit
+        in: query
+        required: false
+        schema:
+          type: integer
+          format: int64
+      responses:
+        '200':
+          description: Ordered group key updates
+          content:
+            application/json:
+              schema: {}
+      security:
+      - paseto: []
+      - device_session:
+        - history:read
+    post:
+      tags: []
+      operationId: mls_commit_append
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      requestBody:
+        content:
+          application/json:
+            schema: {}
+        required: true
+      responses:
+        '201':
+          description: Signed group key update stored in strict order; no secrets seen
+          content:
+            application/json:
+              schema: {}
+        '400':
+          description: Invalid commit or welcome
+        '403':
+          description: Active member required
+        '409':
+          description: Out-of-order group key update
+      security:
+      - paseto: []
+  /projects/{id}/e2ee/mls/key-packages:
+    get:
+      tags: []
+      operationId: mls_key_package_list
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: identity_id
+        in: query
+        required: false
+        schema:
+          type: string
+          format: uuid
+      - name: limit
+        in: query
+        required: false
+        schema:
+          type: integer
+          format: int64
+      responses:
+        '200':
+          description: Available unconsumed member key packages
+          content:
+            application/json:
+              schema: {}
+      security:
+      - paseto: []
+      - device_session:
+        - history:read
+    post:
+      tags: []
+      operationId: mls_key_package_publish
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      requestBody:
+        content:
+          application/json:
+            schema: {}
+        required: true
+      responses:
+        '201':
+          description: Signed member key package stored for asynchronous team invitations
+          content:
+            application/json:
+              schema: {}
+        '400':
+          description: Invalid key package or signature
+        '403':
+          description: Active project member required
+      security:
+      - paseto: []
+  /projects/{id}/e2ee/mls/welcomes:
+    get:
+      tags: []
+      operationId: mls_welcome_list
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: recipient_key
+        in: query
+        required: false
+        schema:
+          type: string
+      - name: after_epoch
+        in: query
+        required: false
+        schema:
+          type: integer
+          format: int64
+      - name: limit
+        in: query
+        required: false
+        schema:
+          type: integer
+          format: int64
+      responses:
+        '200':
+          description: Encrypted group invitations addressed to the caller
+          content:
+            application/json:
+              schema: {}
+      security:
+      - paseto: []
+      - device_session:
+        - history:read
+  /projects/{id}/e2ee/policy:
+    post:
+      tags: []
+      operationId: set_policy
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      requestBody:
+        content:
+          application/json:
+            schema: {}
+        required: true
+      responses:
+        '200':
+          description: Updated private project storage and group key policy
+          content:
+            application/json:
+              schema: {}
+        '400':
+          description: Invalid policy value
+        '403':
+          description: Owners and managers only
+        '422':
+          description: Private storage mode requires an encrypted project
+      security:
+      - paseto: []
+  /projects/{id}/e2ee/threads:
+    get:
+      tags: []
+      operationId: threads_list
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: thread_kind
+        in: query
+        required: false
+        schema:
+          type: string
+      - name: commit_address
+        in: query
+        required: false
+        schema:
+          type: string
+      - name: document_id
+        in: query
+        required: false
+        schema:
+          type: string
+          format: uuid
+      - name: node_id
+        in: query
+        required: false
+        schema:
+          type: string
+      - name: limit
+        in: query
+        required: false
+        schema:
+          type: integer
+          format: int64
+      responses:
+        '200':
+          description: Encrypted discussions, issues, and review notes; opaque ciphertext only
+          content:
+            application/json:
+              schema: {}
+      security:
+      - paseto: []
+      - device_session:
+        - history:read
+    post:
+      tags: []
+      operationId: threads_create
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      requestBody:
+        content:
+          application/json:
+            schema: {}
+        required: true
+      responses:
+        '201':
+          description: Encrypted comment, issue, or review note stored; no plaintext
+          content:
+            application/json:
+              schema: {}
+        '400':
+          description: Invalid encrypted envelope
+        '403':
+          description: Active project contributor required
       security:
       - paseto: []
   /projects/{id}/files:

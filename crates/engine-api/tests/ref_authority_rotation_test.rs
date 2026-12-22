@@ -191,6 +191,7 @@ async fn world(runtime: &PgPool, app: &Router) -> World {
         let signed = SignedCommit::sign(
             Commit {
                 sealed: None,
+                zk_delta: None,
                 version: 1,
                 project,
                 parents: commits.last().cloned().into_iter().collect(),

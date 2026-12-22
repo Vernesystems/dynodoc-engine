@@ -114,6 +114,16 @@ async fn begin(
     actor: Uuid,
     write: bool,
 ) -> Result<(Tx, Member, ReadPermit), ApiError> {
+    begin_inner(state, project, actor, write, true).await
+}
+
+async fn begin_inner(
+    state: &AppState,
+    project: Uuid,
+    actor: Uuid,
+    write: bool,
+    plaintext_content: bool,
+) -> Result<(Tx, Member, ReadPermit), ApiError> {
     let mut tx = state.pool.begin().await?;
     sqlx::query("set local statement_timeout='3s'")
         .execute(&mut *tx)
@@ -131,6 +141,9 @@ async fn begin(
         .ok_or(ApiError::Forbidden)?;
     }
     let role = projects::require(&mut tx, project, actor).await?;
+    if plaintext_content {
+        crate::e2ee::refuse_sealed_project(&mut tx, project, "project_issues").await?;
+    }
     let budget = state.workloads.enter(actor, Some(project))?;
     let rank = rank(&role);
     Ok((tx, Member { role, rank }, budget))
@@ -1147,7 +1160,7 @@ async fn star(
     Path(project): Path<Uuid>,
     auth: AuthContext,
 ) -> Result<Json<Value>, ApiError> {
-    let (mut tx, _, _budget) = begin(&state, project, auth.identity_id, true).await?;
+    let (mut tx, _, _budget) = begin_inner(&state, project, auth.identity_id, true, false).await?;
     let added = sqlx::query(
         "insert into project_star(project_id,identity_id) values($1,$2) on conflict do nothing",
     )
@@ -1177,7 +1190,7 @@ async fn unstar(
     Path(project): Path<Uuid>,
     auth: AuthContext,
 ) -> Result<Json<Value>, ApiError> {
-    let (mut tx, _, _budget) = begin(&state, project, auth.identity_id, true).await?;
+    let (mut tx, _, _budget) = begin_inner(&state, project, auth.identity_id, true, false).await?;
     let removed = sqlx::query("delete from project_star where project_id=$1 and identity_id=$2")
         .bind(project)
         .bind(auth.identity_id)

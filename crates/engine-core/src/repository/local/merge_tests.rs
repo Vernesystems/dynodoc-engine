@@ -325,6 +325,7 @@ async fn without_the_flag_the_commit_is_the_manual_manifest_and_explicit_choices
     files.insert("Report.docx".into(), choice);
     let manual = Commit {
         sealed: None,
+        zk_delta: None,
         version: 1,
         project: s.repo.project(),
         parents: vec![s.left.clone(), s.right.clone()],
