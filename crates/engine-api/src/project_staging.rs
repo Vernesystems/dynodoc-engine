@@ -168,6 +168,29 @@ async fn upload(
         .collect::<Result<_, ApiError>>()?;
     let mut tx = start(&state, &auth).await?;
     authorize(&mut tx, &auth, id, &[input.document], true).await?;
+    let (retention, allow_compression) = crate::e2ee::retention_policy(&mut tx, id).await?;
+    if retention == "zk_delta_only" {
+        for (address, bytes) in &objects {
+            if !bytes.starts_with(engine_core::e2ee::seal::MAGIC) {
+                return Err(ApiError::Coded {
+                    status: axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+                    code: "mode_mismatch",
+                    reason: "Original files stay on your computer only in this private project; only encrypted change objects are accepted.".into(),
+                    details: json!({"retention_mode": retention}),
+                });
+            }
+            let header = engine_core::e2ee::seal::validate(address, bytes)
+                .map_err(|_| bad("Invalid encrypted change object"))?;
+            if !allow_compression && header.is_deflated() {
+                return Err(ApiError::Coded {
+                    status: axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+                    code: "compression_disabled",
+                    reason: "Compression is turned off for this private project.".into(),
+                    details: json!({"allow_compression": false}),
+                });
+            }
+        }
+    }
     let _permit = state.workloads.enter(auth.identity_id, Some(id))?;
     PgStore::new(&mut tx)
         .put_batch(DocumentId(input.document), &objects)
@@ -440,7 +463,7 @@ async fn stage(
             "A recovery commit needs its parent's body, which a history horizon released",
         ));
     }
-    let sealed = crate::e2ee::check_commit(&mut tx, id, &signed.commit).await?;
+    let kind = crate::e2ee::check_commit(&mut tx, id, &signed.commit).await?;
     if let Some(source) = &signed.commit.recovery {
         let plan = recovery::plan(
             source.kind,
@@ -467,21 +490,46 @@ async fn stage(
         seen: BTreeSet::new(),
     };
     for file in signed.commit.files.values() {
-        if sealed {
-            engine_core::e2ee::state::traverse(&mut store, file.document, &file.state, 1_000_000)
+        match kind {
+            crate::e2ee::CommitKind::ZkDeltaV5 {
+                epoch,
+                allow_compression,
+            } => {
+                let raw = store
+                    .get(file.document, &file.state)
+                    .await
+                    .map_err(content_error)?;
+                let header = engine_core::e2ee::seal::validate(&file.state, &raw)
+                    .map_err(|_| bad("Invalid encrypted change object"))?;
+                if header.kind != engine_core::e2ee::seal::Kind::Delta || header.epoch > epoch {
+                    return Err(bad("Encrypted change object does not match this commit"));
+                }
+                if !allow_compression && header.is_deflated() {
+                    return Err(ApiError::Coded {
+                        status: axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+                        code: "compression_disabled",
+                        reason: "Compression is turned off for this private project.".into(),
+                        details: json!({"allow_compression": false}),
+                    });
+                }
+            }
+            crate::e2ee::CommitKind::SealedV4 => {
+                engine_core::e2ee::state::traverse(&mut store, file.document, &file.state, 1_000_000)
+                    .await
+                    .map_err(content_error)?;
+            }
+            crate::e2ee::CommitKind::Plaintext => {
+                typed::read_state(
+                    &mut store,
+                    file.document,
+                    &file.state,
+                    READ_LIMIT,
+                    Default::default(),
+                )
                 .await
                 .map_err(content_error)?;
-            continue;
+            }
         }
-        typed::read_state(
-            &mut store,
-            file.document,
-            &file.state,
-            READ_LIMIT,
-            Default::default(),
-        )
-        .await
-        .map_err(content_error)?;
     }
     sqlx::query("insert into project_staged_commit(identity_id,project_id,address,body,scope,height,device_id) values($1,$2,$3,$4,$5,$6,$7)")
         .bind(auth.identity_id).bind(id).bind(address.as_str()).bind(body).bind(scope).bind(height).bind(device).execute(&mut *tx).await?;

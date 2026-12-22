@@ -60,6 +60,7 @@ pub fn router() -> Router<AppState> {
         )
         .route("/projects/{id}/e2ee/documents", post(document_create))
         .route("/projects/{id}/e2ee/complete", post(complete))
+        .route("/projects/{id}/e2ee/policy", post(set_policy))
         .route("/documents/{id}/e2ee", get(document_status))
         .route(
             "/documents/{id}/e2ee/legacy-erasure",
@@ -144,7 +145,7 @@ pub(crate) async fn refuse_sealed_project(
 
 pub(crate) async fn sealed_project(db: &mut PgConnection, project: Uuid) -> Result<bool, ApiError> {
     Ok(sqlx::query_scalar(
-        "select exists(select 1 from project_settings p where p.space_id=$1 and p.encryption_mode<>'none')",
+        "select exists(select 1 from project_settings p where p.space_id=$1 and (p.encryption_mode<>'none' or p.retention_mode='zk_delta_only'))",
     )
     .bind(project)
     .fetch_one(db)
@@ -156,7 +157,7 @@ pub(crate) async fn sealed_document(
     document: Uuid,
 ) -> Result<bool, ApiError> {
     Ok(sqlx::query_scalar(
-        "select exists(select 1 from document d where d.id=$1 and (d.encryption='sealed' or exists(select 1 from document_storage s where s.document_id=d.id and s.block_hash_key='keyed') or exists(select 1 from project_settings p where p.space_id=document_project(d.id) and p.encryption_mode<>'none')))",
+        "select exists(select 1 from document d where d.id=$1 and (d.encryption='sealed' or exists(select 1 from document_storage s where s.document_id=d.id and s.block_hash_key='keyed') or exists(select 1 from project_settings p where p.space_id=document_project(d.id) and (p.encryption_mode<>'none' or p.retention_mode='zk_delta_only'))))",
     )
     .bind(document)
     .fetch_one(db)
@@ -172,6 +173,20 @@ pub(crate) async fn mode(db: &mut PgConnection, project: Uuid) -> Result<(String
         .ok_or(ApiError::NotFound)
 }
 
+/// `(retention_mode, allow_compression)` of a project.
+pub(crate) async fn retention_policy(
+    db: &mut PgConnection,
+    project: Uuid,
+) -> Result<(String, bool), ApiError> {
+    sqlx::query_as(
+        "select retention_mode,allow_compression from project_settings where space_id=$1",
+    )
+    .bind(project)
+    .fetch_optional(db)
+    .await?
+    .ok_or(ApiError::NotFound)
+}
+
 #[utoipa::path(get, path="/capabilities", responses((status=200, description="Encrypted-project formats and suites this server stores and checks", body=Value)))]
 async fn capabilities(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
     // The installation id clients bind their encryption keys to (not secret).
@@ -179,7 +194,8 @@ async fn capabilities(State(s): State<AppState>) -> Result<Json<Value>, ApiError
         .fetch_one(&s.pool)
         .await?;
     Ok(Json(json!({"installation": installation, "e2ee": {
-        "formats": ["seal-1", "typed-4", "commit-4"],
+        "formats": ["seal-1", "typed-4", "commit-4", "commit-5", "delta-10"],
+        "retention_modes": ["standard", "zk_delta_only"],
         "suites": [engine_core::e2ee::seal::SUITE],
         "grant_suite": {"kem": 32, "kdf": 1, "aead": 2},
         "relay_encodings": ["x25519-aes256gcm-v1"],
@@ -332,7 +348,7 @@ async fn status(
 ) -> Result<Json<Value>, ApiError> {
     let mut db = s.pool.acquire().await?;
     projects::require(&mut db, id, auth.identity_id).await?;
-    let row: (String, i32, bool, bool, String, bool) = sqlx::query_as("select encryption_mode,current_epoch,sealed_name,escrow_required,agent_delegation,rotation_pending from project_settings where space_id=$1")
+    let row: (String, i32, bool, bool, String, bool, String, bool) = sqlx::query_as("select encryption_mode,current_epoch,sealed_name,escrow_required,agent_delegation,rotation_pending,retention_mode,allow_compression from project_settings where space_id=$1")
         .bind(id).fetch_one(&mut *db).await?;
     let head: Option<(i64, String)> = sqlx::query_as("select index,entry_hash from project_e2ee_log where project_id=$1 order by index desc limit 1")
         .bind(id).fetch_optional(&mut *db).await?;
@@ -341,9 +357,14 @@ async fn status(
     Ok(Json(json!({
         "mode": row.0, "current_epoch": row.1, "sealed_name": row.2, "escrow_required": row.3,
         "agent_delegation": row.4, "rotation_pending": row.5,
+        "retention_mode": row.6, "allow_compression": row.7,
         "log_head": head.map(|(i, h)| json!({"index": i, "hash": h})),
         "legacy_plaintext_files": if row.0 == "none" { 0 } else { legacy },
-        "label": "Encrypted project (pre-release, not independently reviewed)",
+        "label": if row.6 == "zk_delta_only" {
+            "Private project (original files stay on your computer only)"
+        } else {
+            "Encrypted project (pre-release, not independently reviewed)"
+        },
     })))
 }
 
@@ -1290,6 +1311,66 @@ async fn connector_grants(
     Ok(Json(json!({"project": project, "grants": grants})))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PolicyUpdate {
+    retention_mode: Option<String>,
+    allow_compression: Option<bool>,
+}
+
+#[utoipa::path(post, path="/projects/{id}/e2ee/policy", params(("id"=Uuid,Path)), request_body=Value, security(("paseto"=[])), responses((status=200, description="Updated private project storage policy", body=Value),(status=400, description="Invalid policy value"),(status=403, description="Owners and managers only"),(status=422, description="Private storage mode requires an encrypted project")))]
+async fn set_policy(
+    State(s): State<AppState>,
+    auth: AuthContext,
+    Path(id): Path<Uuid>,
+    Json(input): Json<PolicyUpdate>,
+) -> Result<Json<Value>, ApiError> {
+    let mut tx = s.pool.begin().await?;
+    devices::account_lock(&mut tx, &auth).await?;
+    let role = projects::lock(&mut tx, id, auth.identity_id).await?;
+    if !matches!(role.as_str(), "owner" | "manager") {
+        return Err(ApiError::Forbidden);
+    }
+    let (enc_mode, _) = mode(&mut tx, id).await?;
+    let (mut retention, mut allow_comp) = retention_policy(&mut tx, id).await?;
+    if let Some(rm) = input.retention_mode {
+        if !matches!(rm.as_str(), "standard" | "zk_delta_only") {
+            return Err(bad("Choose standard or local-only private storage mode"));
+        }
+        if rm == "zk_delta_only" && enc_mode == "none" {
+            return Err(coded(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "mode_mismatch",
+                "Turn on project encryption before enabling local-only original file storage.",
+                json!({"mode": enc_mode}),
+            ));
+        }
+        retention = rm;
+    }
+    if let Some(ac) = input.allow_compression {
+        allow_comp = ac;
+    }
+    sqlx::query("update project_settings set retention_mode=$2, allow_compression=$3 where space_id=$1")
+        .bind(id)
+        .bind(&retention)
+        .bind(allow_comp)
+        .execute(&mut *tx)
+        .await?;
+    audit(
+        &mut tx,
+        auth.identity_id,
+        "e2ee.policy_updated",
+        id,
+        json!({"retention_mode": retention, "allow_compression": allow_comp}),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Json(json!({
+        "retention_mode": retention,
+        "allow_compression": allow_comp,
+    })))
+}
+
 #[utoipa::path(get, path="/documents/{id}/e2ee", params(("id"=Uuid,Path)), security(("paseto"=[])), responses((status=200, description="Document encryption status, keyed-ledger status and owning project mode; no content", body=Value)))]
 async fn document_status(
     State(s): State<AppState>,
@@ -1298,22 +1379,25 @@ async fn document_status(
 ) -> Result<Json<Value>, ApiError> {
     let mut db = s.pool.acquire().await?;
     crate::access::require_member(&mut db, id, auth.identity_id).await?;
-    let row: Option<(String, bool, Option<Uuid>, Option<String>)> = sqlx::query_as(
-        "select d.encryption, exists(select 1 from document_storage ds where ds.document_id=d.id and ds.block_hash_key='keyed'), document_project(d.id), (select p.encryption_mode from project_settings p where p.space_id=document_project(d.id)) from document d where d.id=$1 and d.deleted_at is null",
+    let row: Option<(String, bool, Option<Uuid>, Option<String>, Option<String>)> = sqlx::query_as(
+        "select d.encryption, exists(select 1 from document_storage ds where ds.document_id=d.id and ds.block_hash_key='keyed'), document_project(d.id), (select p.encryption_mode from project_settings p where p.space_id=document_project(d.id)), (select p.retention_mode from project_settings p where p.space_id=document_project(d.id)) from document d where d.id=$1 and d.deleted_at is null",
     )
     .bind(id)
     .fetch_optional(&mut *db)
     .await?;
-    let (encryption, keyed_ledger, project_id, project_mode) = row.ok_or(ApiError::NotFound)?;
+    let (encryption, keyed_ledger, project_id, project_mode, retention_mode) =
+        row.ok_or(ApiError::NotFound)?;
     let encrypted = encryption == "sealed"
         || keyed_ledger
-        || project_mode.as_deref().is_some_and(|m| m != "none");
+        || project_mode.as_deref().is_some_and(|m| m != "none")
+        || retention_mode.as_deref() == Some("zk_delta_only");
     Ok(Json(json!({
         "document": id,
         "encryption": encryption,
         "keyed_ledger": keyed_ledger,
         "project_id": project_id,
         "project_encryption_mode": project_mode.unwrap_or_else(|| "none".into()),
+        "retention_mode": retention_mode.unwrap_or_else(|| "standard".into()),
         "encrypted": encrypted,
     })))
 }
@@ -1333,6 +1417,7 @@ async fn document_status(
     grants_add,
     document_create,
     complete,
+    set_policy,
     document_status,
     legacy_erasure_request,
     legacy_erasure_list,
@@ -1341,29 +1426,86 @@ async fn document_status(
 ))]
 pub struct E2eeApi;
 
-/// The mode rules of a staged or published commit (protocol 4.3 and 4.7). Returns whether
-/// the commit is sealed: then every file is a sealed document, the epoch exists and the
-/// membership head is an entry of the project's log. A plaintext project refuses sealed
-/// commits and an encrypted one refuses plaintext commits.
+/// Verified encryption mode of a staged or published project commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CommitKind {
+    Plaintext,
+    SealedV4,
+    ZkDeltaV5 {
+        epoch: u32,
+        allow_compression: bool,
+    },
+}
+
+/// The mode rules of a staged or published commit (protocol 4.3, 4.7 and v5 delta-only).
+/// A plaintext project refuses encrypted commits; an encrypted project refuses plaintext
+/// commits; a local-only private project accepts only v5 encrypted delta commits.
 pub(crate) async fn check_commit(
     tx: &mut Transaction<'_, Postgres>,
     project: Uuid,
     commit: &engine_core::repository::Commit,
-) -> Result<bool, ApiError> {
+) -> Result<CommitKind, ApiError> {
     let (current_mode, epoch) = mode(tx, project).await?;
-    let sealed = commit.sealed.as_deref();
-    let mismatch = || {
+    let (retention, allow_compression) = retention_policy(tx, project).await?;
+    let mismatch = |reason: &str| {
         coded(
             StatusCode::UNPROCESSABLE_ENTITY,
             "mode_mismatch",
-            "An encrypted project takes only sealed (version 4) commits, and a plaintext project refuses them",
-            json!({"mode": current_mode}),
+            reason,
+            json!({"mode": current_mode, "retention_mode": retention}),
         )
     };
-    let Some(sealed) = sealed else {
+    if let Some(zk) = commit.zk_delta.as_deref() {
+        if current_mode == "none" {
+            return Err(mismatch(
+                "This project is not private and does not accept encrypted change commits.",
+            ));
+        }
+        if zk.epoch as i64 > epoch as i64 {
+            return Err(bad(
+                "This commit uses an access key version that has not been opened yet.",
+            ));
+        }
+        let known: bool = sqlx::query_scalar(
+            "select exists(select 1 from project_e2ee_log where project_id=$1 and entry_hash=$2)",
+        )
+        .bind(project)
+        .bind(&zk.membership_head)
+        .fetch_one(&mut **tx)
+        .await?;
+        if !known {
+            return Err(bad(
+                "This commit references a membership record that is not in this project.",
+            ));
+        }
+        let docs: Vec<Uuid> = commit.files.values().map(|f| f.document.0).collect();
+        let all: i64 = sqlx::query_scalar(
+            "select count(*) from document where id=any($1) and encryption='sealed'",
+        )
+        .bind(&docs)
+        .fetch_one(&mut **tx)
+        .await?;
+        if all != docs.len() as i64 {
+            return Err(mismatch(
+                "Every file in a private project commit must be marked private.",
+            ));
+        }
+        return Ok(CommitKind::ZkDeltaV5 {
+            epoch: zk.epoch,
+            allow_compression,
+        });
+    }
+    if retention == "zk_delta_only" {
+        return Err(mismatch(
+            "Original files stay on your computer only in this private project; only encrypted change commits are accepted.",
+        ));
+    }
+    let Some(sealed) = commit.sealed.as_deref() else {
         // A migrating project still reads its legacy plaintext files; new writes are sealed.
         if current_mode == "sealed" {
-            return Err(mismatch());
+            return Err(mismatch(
+                "This private project accepts only encrypted commits.",
+            ));
         }
         let docs: Vec<Uuid> = commit.files.values().map(|f| f.document.0).collect();
         let any_sealed: bool = sqlx::query_scalar(
@@ -1373,16 +1515,22 @@ pub(crate) async fn check_commit(
         .fetch_one(&mut **tx)
         .await?;
         return if any_sealed {
-            Err(mismatch())
+            Err(mismatch(
+                "A private file cannot be updated by a standard unencrypted commit.",
+            ))
         } else {
-            Ok(false)
+            Ok(CommitKind::Plaintext)
         };
     };
     if current_mode == "none" {
-        return Err(mismatch());
+        return Err(mismatch(
+            "This project is not private and does not accept encrypted commits.",
+        ));
     }
     if sealed.epoch as i64 > epoch as i64 {
-        return Err(bad("The commit names an epoch that is not open yet"));
+        return Err(bad(
+            "This commit uses an access key version that has not been opened yet.",
+        ));
     }
     let known: bool = sqlx::query_scalar(
         "select exists(select 1 from project_e2ee_log where project_id=$1 and entry_hash=$2)",
@@ -1393,7 +1541,7 @@ pub(crate) async fn check_commit(
     .await?;
     if !known {
         return Err(bad(
-            "The commit names a membership head that is not in this project's log",
+            "This commit references a membership record that is not in this project.",
         ));
     }
     let docs: Vec<Uuid> = commit.files.values().map(|f| f.document.0).collect();
@@ -1404,9 +1552,11 @@ pub(crate) async fn check_commit(
     .fetch_one(&mut **tx)
     .await?;
     if all != docs.len() as i64 {
-        return Err(mismatch());
+        return Err(mismatch(
+            "Every file in a private project commit must be marked private.",
+        ));
     }
-    Ok(true)
+    Ok(CommitKind::SealedV4)
 }
 
 /// The matrix feature a document route needs plaintext for, by the path after
@@ -1472,7 +1622,7 @@ pub(crate) async fn guard(
             return next.run(request).await;
         };
         match sqlx::query_scalar::<_, bool>(
-            "select encryption_mode<>'none' from project_settings where space_id=$1",
+            "select encryption_mode<>'none' or retention_mode='zk_delta_only' from project_settings where space_id=$1",
         )
         .bind(id)
         .fetch_optional(&pool)
@@ -1500,7 +1650,7 @@ pub(crate) async fn guard(
         return next.run(request).await;
     };
     match sqlx::query_scalar::<_, bool>(
-        "select d.encryption='sealed' or exists(select 1 from document_storage s where s.document_id=d.id and s.block_hash_key='keyed') or exists(select 1 from project_settings p where p.space_id=document_project(d.id) and p.encryption_mode<>'none') from document d where d.id=$1",
+        "select d.encryption='sealed' or exists(select 1 from document_storage s where s.document_id=d.id and s.block_hash_key='keyed') or exists(select 1 from project_settings p where p.space_id=document_project(d.id) and (p.encryption_mode<>'none' or p.retention_mode='zk_delta_only')) from document d where d.id=$1",
     )
     .bind(id)
     .fetch_optional(&pool)

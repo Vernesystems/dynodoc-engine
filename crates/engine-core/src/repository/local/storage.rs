@@ -13,6 +13,10 @@ pub const SCHEMA_VERSION: i64 = 3;
 /// Schema 4 (history horizons) is written only by the first horizon apply, never by
 /// an open: an unpruned repository stays readable by schema-3 binaries.
 pub const HORIZON_SCHEMA_VERSION: i64 = 4;
+/// Schema 5 adds `local_base_pin` and `local_only_objects` so local original base files
+/// stay strictly local and are excluded from remote transfer inventories. Written lazily
+/// when local base pinning or zero-knowledge delta commits are used.
+pub const ZK_SCHEMA_VERSION: i64 = 5;
 const CAPACITY: &str = "local repository capacity exceeded";
 const HELP: &str = "local storage capacity; inspect repository storage and explicitly increase limits to retain more history";
 
@@ -89,12 +93,20 @@ fn is_capacity(error: &sqlx::Error) -> bool {
 /// Schemas this build opens. A client that predates a number rejects it, exactly
 /// as the schema-1-only clients reject 2 and the schema-2 clients reject 3.
 pub(super) fn supported(version: i64) -> bool {
-    (1..=HORIZON_SCHEMA_VERSION).contains(&version)
+    (1..=ZK_SCHEMA_VERSION).contains(&version)
 }
 
 /// Schema 3 -> 4: horizon, skeleton, frontier and released-state tables.
 pub(super) async fn upgrade_horizons(connection: &mut SqliteConnection) -> Result<(), Error> {
     sqlx::raw_sql(include_str!("storage_v4.sql"))
+        .execute(connection)
+        .await?;
+    Ok(())
+}
+
+/// Schema 4 -> 5: local base pin and local-only object exclusion tables.
+pub(super) async fn upgrade_zk(connection: &mut SqliteConnection) -> Result<(), Error> {
+    sqlx::raw_sql(include_str!("storage_v5.sql"))
         .execute(connection)
         .await?;
     Ok(())

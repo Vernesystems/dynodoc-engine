@@ -198,7 +198,7 @@ async fn publish(
             "A version 4 commit cannot be checked against a parent a history horizon released",
         ));
     }
-    let sealed = crate::e2ee::check_commit(&mut tx, id, &stored.signed.commit).await?;
+    let kind = crate::e2ee::check_commit(&mut tx, id, &stored.signed.commit).await?;
     // Traverse verified typed roots, never promote an account's upload inventory.
     let mut objects = PrivateStore {
         db: &mut tx,
@@ -210,20 +210,50 @@ async fn publish(
     };
     let mut reachable = Vec::new();
     for file in stored.signed.commit.files.values() {
-        if sealed {
-            engine_core::e2ee::state::traverse(&mut objects, file.document, &file.state, 1_000_000)
+        match kind {
+            crate::e2ee::CommitKind::ZkDeltaV5 {
+                epoch,
+                allow_compression,
+            } => {
+                let raw = objects
+                    .get(file.document, &file.state)
+                    .await
+                    .map_err(content_error)?;
+                let header = engine_core::e2ee::seal::validate(&file.state, &raw)
+                    .map_err(|_| bad("Invalid encrypted change object"))?;
+                if header.kind != engine_core::e2ee::seal::Kind::Delta || header.epoch > epoch {
+                    return Err(bad("Encrypted change object does not match this commit"));
+                }
+                if !allow_compression && header.is_deflated() {
+                    return Err(ApiError::Coded {
+                        status: axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+                        code: "compression_disabled",
+                        reason: "Compression is turned off for this private project.".into(),
+                        details: json!({"allow_compression": false}),
+                    });
+                }
+            }
+            crate::e2ee::CommitKind::SealedV4 => {
+                engine_core::e2ee::state::traverse(
+                    &mut objects,
+                    file.document,
+                    &file.state,
+                    1_000_000,
+                )
                 .await
                 .map_err(content_error)?;
-        } else {
-            typed::read_state(
-                &mut objects,
-                file.document,
-                &file.state,
-                READ_LIMIT,
-                Default::default(),
-            )
-            .await
-            .map_err(content_error)?;
+            }
+            crate::e2ee::CommitKind::Plaintext => {
+                typed::read_state(
+                    &mut objects,
+                    file.document,
+                    &file.state,
+                    READ_LIMIT,
+                    Default::default(),
+                )
+                .await
+                .map_err(content_error)?;
+            }
         }
         reachable.extend(
             std::mem::take(&mut objects.seen)
