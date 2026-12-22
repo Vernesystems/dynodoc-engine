@@ -430,6 +430,15 @@ pub fn chain_hash_v2(
     )))
 }
 
+/// Canonical domain-separated bytes (hex) a human reviewer signs with Ed25519 for a
+/// private-project approval or change request.
+pub fn review_signing_message(envelope: &str) -> Result<String, Error> {
+    let envelope: e2ee::review::ReviewEnvelope = parse(envelope)?;
+    Ok(hashing::hex(
+        &envelope.signing_message().map_err(engine)?,
+    ))
+}
+
 #[cfg(test)]
 mod zk_delta_wasm_tests {
     use super::*;

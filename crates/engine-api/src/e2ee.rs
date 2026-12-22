@@ -61,6 +61,10 @@ pub fn router() -> Router<AppState> {
         .route("/projects/{id}/e2ee/documents", post(document_create))
         .route("/projects/{id}/e2ee/complete", post(complete))
         .route("/projects/{id}/e2ee/policy", post(set_policy))
+        .route(
+            "/projects/{id}/e2ee/threads",
+            get(threads_list).post(threads_create),
+        )
         .route("/documents/{id}/e2ee", get(document_status))
         .route(
             "/documents/{id}/e2ee/legacy-erasure",
@@ -275,7 +279,7 @@ async fn entries(db: &mut PgConnection, project: Uuid) -> Result<Vec<SignedEntry
 }
 
 /// The project's membership as its stored, verified log states it.
-async fn replay(db: &mut PgConnection, project: Uuid) -> Result<Log, ApiError> {
+pub(crate) async fn replay(db: &mut PgConnection, project: Uuid) -> Result<Log, ApiError> {
     Log::replay(project, &entries(db, project).await?)
         .map_err(|e| ApiError::Internal(format!("stored membership log no longer verifies: {e}")))
 }
@@ -1371,6 +1375,202 @@ async fn set_policy(
     })))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewSealedThread {
+    thread_kind: String,
+    commit_address: Option<String>,
+    document_id: Option<Uuid>,
+    node_id: Option<String>,
+    author_key: String,
+    /// Base64-encoded encrypted envelope (`Kind::Comment` or `Kind::Meta`).
+    sealed_body: String,
+}
+
+#[derive(Deserialize)]
+struct ThreadQuery {
+    thread_kind: Option<String>,
+    commit_address: Option<String>,
+    document_id: Option<Uuid>,
+    node_id: Option<String>,
+    limit: Option<i64>,
+}
+
+#[utoipa::path(post, path="/projects/{id}/e2ee/threads", params(("id"=Uuid,Path)), request_body=Value, security(("paseto"=[])), responses((status=201, description="Encrypted comment, issue, or review note stored; no plaintext", body=Value),(status=400, description="Invalid encrypted envelope"),(status=403, description="Active project contributor required")))]
+async fn threads_create(
+    State(s): State<AppState>,
+    auth: AuthContext,
+    Path(id): Path<Uuid>,
+    Json(input): Json<NewSealedThread>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    if !matches!(
+        input.thread_kind.as_str(),
+        "comment" | "issue" | "review_note"
+    ) {
+        return Err(bad("Choose comment, issue, or review_note"));
+    }
+    if let Some(addr) = &input.commit_address {
+        engine_core::shared_checkpoint::Address::try_from(addr.clone())
+            .map_err(|_| bad("Invalid version reference"))?;
+    }
+    if let Some(node) = &input.node_id {
+        if node.is_empty() || node.len() > 64 || node.chars().any(char::is_control) {
+            return Err(bad("Invalid item reference"));
+        }
+    }
+    let body_bytes = STANDARD
+        .decode(&input.sealed_body)
+        .map_err(|_| bad("Invalid encrypted note encoding"))?;
+    let (header, _) = engine_core::e2ee::seal::Header::parse(&body_bytes)
+        .map_err(|_| bad("Invalid encrypted note"))?;
+    if !matches!(
+        header.kind,
+        engine_core::e2ee::seal::Kind::Comment | engine_core::e2ee::seal::Kind::Meta
+    ) {
+        return Err(bad(
+            "Private project discussions must be sent as encrypted notes.",
+        ));
+    }
+
+    let mut tx = s.pool.begin().await?;
+    devices::account_lock(&mut tx, &auth).await?;
+    let role = projects::require(&mut tx, id, auth.identity_id).await?;
+    if role == "viewer" {
+        return Err(ApiError::Forbidden);
+    }
+    let (enc_mode, current_epoch) = mode(&mut tx, id).await?;
+    let (_, allow_compression) = retention_policy(&mut tx, id).await?;
+    if enc_mode == "none" {
+        return Err(coded(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "mode_mismatch",
+            "Private discussion threads are only available in private projects.",
+            json!({"mode": enc_mode}),
+        ));
+    }
+    if header.epoch as i64 > current_epoch as i64 {
+        return Err(bad(
+            "This note uses an access key version that has not been opened yet.",
+        ));
+    }
+    if !allow_compression && header.is_deflated() {
+        return Err(coded(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "compression_disabled",
+            "Compression is turned off for this private project.",
+            json!({"allow_compression": false}),
+        ));
+    }
+    own_key(&mut tx, auth.identity_id, &input.author_key).await?;
+    let log = replay(&mut tx, id).await?;
+    if !matches!(log.signer(&input.author_key), Some((who, _)) if who == auth.identity_id) {
+        return Err(ApiError::Forbidden);
+    }
+    if let Some(doc_id) = input.document_id {
+        let belongs: bool = sqlx::query_scalar(
+            "select exists(select 1 from document where id=$1 and deleted_at is null and document_project(id)=$2)",
+        )
+        .bind(doc_id)
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !belongs {
+            return Err(bad("That file does not belong to this project"));
+        }
+    }
+    let thread_id: Uuid = sqlx::query_scalar(
+        "insert into project_sealed_thread(project_id,thread_kind,commit_address,document_id,node_id,author_id,author_key,epoch,sealed_body) values($1,$2,$3,$4,$5,$6,$7,$8,$9) returning id",
+    )
+    .bind(id)
+    .bind(&input.thread_kind)
+    .bind(&input.commit_address)
+    .bind(input.document_id)
+    .bind(&input.node_id)
+    .bind(auth.identity_id)
+    .bind(&input.author_key)
+    .bind(header.epoch as i32)
+    .bind(&body_bytes)
+    .fetch_one(&mut *tx)
+    .await?;
+    audit(
+        &mut tx,
+        auth.identity_id,
+        "e2ee.thread_created",
+        id,
+        json!({"thread": thread_id, "kind": input.thread_kind}),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({"id": thread_id, "thread_kind": input.thread_kind, "epoch": header.epoch})),
+    ))
+}
+
+#[utoipa::path(get, path="/projects/{id}/e2ee/threads", params(("id"=Uuid,Path),("thread_kind"=Option<String>,Query),("commit_address"=Option<String>,Query),("document_id"=Option<Uuid>,Query),("node_id"=Option<String>,Query),("limit"=Option<i64>,Query)), security(("paseto"=[]),("device_session"=["history:read"])), responses((status=200, description="Encrypted discussions, issues, and review notes; opaque ciphertext only", body=Value)))]
+async fn threads_list(
+    State(s): State<AppState>,
+    auth: ProjectAuth<HistoryRead>,
+    Path(id): Path<Uuid>,
+    Query(q): Query<ThreadQuery>,
+) -> Result<Json<Value>, ApiError> {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    let limit = q.limit.unwrap_or(100).clamp(1, PAGE);
+    let mut db = s.pool.acquire().await?;
+    projects::require(&mut db, id, auth.identity_id).await?;
+    #[allow(clippy::type_complexity)]
+    let rows: Vec<(
+        Uuid,
+        String,
+        Option<String>,
+        Option<Uuid>,
+        Option<String>,
+        Uuid,
+        String,
+        i32,
+        Vec<u8>,
+        chrono::DateTime<chrono::Utc>,
+    )> = sqlx::query_as(
+        "select id,thread_kind,commit_address,document_id,node_id,author_id,author_key,epoch,sealed_body,created_at \
+         from project_sealed_thread \
+         where project_id=$1 \
+           and ($2::text is null or thread_kind=$2) \
+           and ($3::text is null or commit_address=$3) \
+           and ($4::uuid is null or document_id=$4) \
+           and ($5::text is null or node_id=$5) \
+         order by created_at asc, id asc limit $6",
+    )
+    .bind(id)
+    .bind(&q.thread_kind)
+    .bind(&q.commit_address)
+    .bind(q.document_id)
+    .bind(&q.node_id)
+    .bind(limit)
+    .fetch_all(&mut *db)
+    .await?;
+    let items: Vec<Value> = rows
+        .into_iter()
+        .map(
+            |(tid, kind, commit_addr, doc_id, node_id, author_id, author_key, epoch, body, at)| {
+                json!({
+                    "id": tid,
+                    "thread_kind": kind,
+                    "commit_address": commit_addr,
+                    "document_id": doc_id,
+                    "node_id": node_id,
+                    "author_id": author_id,
+                    "author_key": author_key,
+                    "epoch": epoch,
+                    "sealed_body": STANDARD.encode(body),
+                    "created_at": at,
+                })
+            },
+        )
+        .collect();
+    Ok(Json(json!({"items": items})))
+}
+
 #[utoipa::path(get, path="/documents/{id}/e2ee", params(("id"=Uuid,Path)), security(("paseto"=[])), responses((status=200, description="Document encryption status, keyed-ledger status and owning project mode; no content", body=Value)))]
 async fn document_status(
     State(s): State<AppState>,
@@ -1418,6 +1618,8 @@ async fn document_status(
     document_create,
     complete,
     set_policy,
+    threads_create,
+    threads_list,
     document_status,
     legacy_erasure_request,
     legacy_erasure_list,

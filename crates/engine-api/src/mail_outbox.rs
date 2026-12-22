@@ -66,6 +66,33 @@ struct Message {
     text: String,
     html: String,
     reply_to: Option<String>,
+    /// Optional owning project; when private/encrypted, subject and body are redacted to an
+    /// opaque pointer so zero file titles or content snippets ever enter email queues.
+    #[serde(default)]
+    project_id: Option<Uuid>,
+    /// Optional owning document; checked for private/encrypted status as well.
+    #[serde(default)]
+    document_id: Option<Uuid>,
+}
+
+/// Produce opaque, plain-English email content naming only the project ID (zero titles or snippets).
+pub(crate) fn opaque_private_mail(kind: &str, project_id: Option<Uuid>) -> (String, String, String) {
+    let label = match kind {
+        "invitation" => "New private project invitation in Dynodoc",
+        "approval" => "Private review activity in Dynodoc",
+        _ => "New private activity in Dynodoc",
+    };
+    let pointer = match project_id {
+        Some(id) => format!("project {id}"),
+        None => "a private project".into(),
+    };
+    let text = format!(
+        "You have new activity in {pointer}. Open Dynodoc on your device to view the details."
+    );
+    let html = format!(
+        "<p>You have new activity in <code>{pointer}</code>. Open Dynodoc on your device to view the details.</p>"
+    );
+    (label.into(), text, html)
 }
 
 /// `POST /internal/mail/outbox`: queue one message; answers its id.
@@ -82,24 +109,52 @@ async fn enqueue(
     }
     let to = address(&m.to)?;
     let reply_to = m.reply_to.as_deref().map(address).transpose()?;
-    let subject = m.subject.trim();
-    if subject.is_empty() || subject.chars().count() > 300 || subject.chars().any(char::is_control)
+    let subject_trimmed = m.subject.trim();
+    if subject_trimmed.is_empty()
+        || subject_trimmed.chars().count() > 300
+        || subject_trimmed.chars().any(char::is_control)
     {
         return Err(bad("A subject of 1 to 300 characters on one line."));
     }
     if m.text.len() + m.html.len() > MAX_BODIES {
         return Err(bad("The message is larger than 256 KiB."));
     }
+    let mut is_private = false;
+    let mut resolved_project = m.project_id;
+    if m.project_id.is_some() || m.document_id.is_some() {
+        let mut db = state.pool.acquire().await?;
+        if let Some(pid) = m.project_id {
+            if crate::e2ee::sealed_project(&mut db, pid).await? {
+                is_private = true;
+            }
+        }
+        if let Some(did) = m.document_id {
+            if crate::e2ee::sealed_document(&mut db, did).await? {
+                is_private = true;
+            }
+            if resolved_project.is_none() {
+                resolved_project = sqlx::query_scalar("select document_project($1)")
+                    .bind(did)
+                    .fetch_one(&mut *db)
+                    .await?;
+            }
+        }
+    }
+    let (subject, text_body, html_body) = if is_private {
+        opaque_private_mail(&m.kind, resolved_project)
+    } else {
+        (subject_trimmed.to_owned(), m.text, m.html)
+    };
     let id: Uuid = sqlx::query_scalar("insert into mail_outbox(kind,recipient,reply_to,subject,text_body,html_body) values($1,$2,$3,$4,$5,$6) returning id")
         .bind(&m.kind)
         .bind(&to)
         .bind(&reply_to)
-        .bind(subject)
-        .bind(&m.text)
-        .bind(&m.html)
+        .bind(&subject)
+        .bind(&text_body)
+        .bind(&html_body)
         .fetch_one(&state.pool)
         .await?;
-    Ok(Json(json!({ "id": id })))
+    Ok(Json(json!({ "id": id, "redacted": is_private })))
 }
 
 #[derive(Deserialize)]
@@ -193,4 +248,22 @@ async fn view(
         .fetch_one(&state.pool)
         .await?;
     Ok(Json(body))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opaque_private_mail_contains_only_project_pointer_and_plain_english() {
+        let project = Uuid::from_u128(0xdeadbeef);
+        let (subj, text, html) = opaque_private_mail("approval", Some(project));
+        assert!(text.contains(&project.to_string()));
+        assert!(html.contains(&project.to_string()));
+        for jargon in ["zk_delta", "DYNOSEAL", "Merkle", "ULID", "HPKE", "TreeKEM", "epoch"] {
+            assert!(!subj.contains(jargon));
+            assert!(!text.contains(jargon));
+            assert!(!html.contains(jargon));
+        }
+    }
 }

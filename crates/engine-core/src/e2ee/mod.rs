@@ -35,6 +35,7 @@ pub mod records;
 pub mod recovery;
 #[cfg(feature = "local")]
 pub mod relay;
+pub mod review;
 pub mod seal;
 pub mod state;
 

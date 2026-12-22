@@ -60,6 +60,8 @@ const HISTORY: &[&str] = &[
     "device_encryption_key",
     "project_e2ee_log",
     "project_key_epoch",
+    // Encrypted review threads, discussions, and issues (schema 148).
+    "project_sealed_thread",
 ];
 const MUTABLE: &[&str] = &[
     // OAuth (schema 58): a grant rotates its refresh token; a revoked one is replaced.

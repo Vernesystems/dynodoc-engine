@@ -205,3 +205,9 @@ pub fn chain_hash_v2(
         prev_chain_hash,
     ))
 }
+
+/// Domain-separated bytes (hex) a human reviewer signs for a verified approval.
+#[wasm_bindgen(js_name = reviewSigningMessage)]
+pub fn review_signing_message(envelope: &str) -> Result<String, JsError> {
+    js(engine::review_signing_message(envelope))
+}
