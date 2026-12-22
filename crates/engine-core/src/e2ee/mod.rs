@@ -110,12 +110,9 @@ pub(crate) fn canonical<T: serde::Serialize>(value: &T) -> Result<Vec<u8>, Error
 
 #[cfg(feature = "local")]
 pub(crate) fn random<const N: usize>() -> Result<[u8; N], Error> {
-    use ring::rand::SecureRandom;
-    let mut out = [0u8; N];
-    ring::rand::SystemRandom::new()
-        .fill(&mut out)
-        .map_err(|_| Error::Random)?;
-    Ok(out)
+    ring::rand::generate(&ring::rand::SystemRandom::new())
+        .map(ring::rand::Random::expose)
+        .map_err(|_| Error::Random)
 }
 
 /// Ed25519 verification of `message` under a lowercase-hex public key.

@@ -1866,7 +1866,7 @@ async fn review(
             "Provide both your signing key and approval signature together.",
         ));
     }
-    let sealed_note_bytes = match &input.sealed_note {
+    let sealed_note = match &input.sealed_note {
         None => None,
         Some(b64) => {
             let bytes = STANDARD
@@ -1880,7 +1880,7 @@ async fn review(
             ) {
                 return Err(bad("Invalid encrypted review note type"));
             }
-            Some(bytes)
+            Some((bytes, hdr))
         }
     };
     let mut tx = start(&state, &auth).await?;
@@ -1915,6 +1915,32 @@ async fn review(
             reason: "The approval must bind the candidate's resolution set; review the automatic resolutions again".into(),
         });
     }
+    if let Some((_, hdr)) = &sealed_note {
+        let (enc_mode, _) = crate::e2ee::mode(&mut tx, id).await?;
+        if enc_mode == "none" {
+            return Err(ApiError::Coded {
+                status: axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+                code: "mode_mismatch",
+                reason: "Encrypted review notes are only available in private projects.".into(),
+                details: json!({"mode": enc_mode}),
+            });
+        }
+        let max_epoch = crate::e2ee::effective_epoch(&mut tx, id).await?;
+        if i64::from(hdr.epoch) > max_epoch {
+            return Err(bad(
+                "This review note uses an access key version that has not been opened yet.",
+            ));
+        }
+        let (_, allow_compression) = crate::e2ee::retention_policy(&mut tx, id).await?;
+        if !allow_compression && hdr.is_deflated() {
+            return Err(ApiError::Coded {
+                status: axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+                code: "compression_disabled",
+                reason: "Compression is turned off for this private project.".into(),
+                details: json!({"allow_compression": false}),
+            });
+        }
+    }
     let require_signed = crate::e2ee::sealed_project(&mut tx, id).await?;
     if require_signed {
         let (Some(rk), Some(sig)) = (input.reviewer_key.as_deref(), input.signature.as_deref())
@@ -1940,7 +1966,9 @@ async fn review(
     } else if let (Some(rk), Some(sig)) =
         (input.reviewer_key.as_deref(), input.signature.as_deref())
     {
-        // Optional signed approval on standard projects: still verify cryptographic validity.
+        // Optional signed approval on standard projects: verify the signing key belongs
+        // to the caller (active, non-revoked) and verify the Ed25519 signature.
+        crate::devices::current_key(&mut tx, auth.identity_id, rk).await?;
         let envelope = engine_core::e2ee::review::ReviewEnvelope {
             version: engine_core::e2ee::review::REVIEW_VERSION,
             project: id,
@@ -1960,10 +1988,11 @@ async fn review(
         .map_err(|_| bad("This approval signature could not be verified."))?;
     }
     let latest = latest_reviews(&mut tx, id, &input.target).await?;
-    if latest
-        .iter()
-        .any(|(who, decision, _, _, _)| *who == auth.identity_id && decision == &input.decision)
-    {
+    if latest.iter().any(|(who, decision, _, _, existing_sig)| {
+        *who == auth.identity_id
+            && decision == &input.decision
+            && (existing_sig.is_some() || input.signature.is_none())
+    }) {
         tx.commit().await?;
         return Ok(Json(json!({"recorded":true,"unchanged":true})));
     }
@@ -1974,6 +2003,7 @@ async fn review(
     {
         return Err(bad("At most 256 reviewers per candidate/base"));
     }
+    let sealed_note_bytes = sealed_note.map(|(b, _)| b);
     let review_id: i64=sqlx::query_scalar("insert into project_history_review(project_id,candidate,branch,expected_generation,expected_commit,reviewer,decision,resolution_set,reviewer_key,signature,sealed_note) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) returning id")
         .bind(id).bind(input.target.candidate.as_str()).bind(&input.target.branch).bind(input.target.generation()).bind(input.target.previous()).bind(auth.identity_id).bind(&input.decision).bind(&input.resolution_set).bind(&input.reviewer_key).bind(&input.signature).bind(&sealed_note_bytes).fetch_one(&mut *tx).await?;
     audit(

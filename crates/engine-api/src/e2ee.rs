@@ -200,6 +200,31 @@ pub(crate) async fn retention_policy(
     .ok_or(ApiError::NotFound)
 }
 
+/// Highest active key epoch of a project: strictly `project_settings.current_epoch` for
+/// `hpke_v1` projects, or the maximum of `current_epoch` and the latest committed MLS epoch
+/// in `project_mls_commit` when `group_key_mode = 'mls_v1'` (without clobbering
+/// `project_settings.current_epoch`, which stays owned by `project_key_epoch`).
+pub(crate) async fn effective_epoch(db: &mut PgConnection, project: Uuid) -> Result<i64, ApiError> {
+    let (current_epoch, group_mode): (i32, String) = sqlx::query_as(
+        "select current_epoch, group_key_mode from project_settings where space_id=$1",
+    )
+    .bind(project)
+    .fetch_optional(&mut *db)
+    .await?
+    .ok_or(ApiError::NotFound)?;
+    let mut epoch = i64::from(current_epoch);
+    if group_mode == "mls_v1" {
+        let mls_epoch: i64 = sqlx::query_scalar(
+            "select coalesce(max(epoch), 0) from project_mls_commit where project_id=$1",
+        )
+        .bind(project)
+        .fetch_one(&mut *db)
+        .await?;
+        epoch = epoch.max(mls_epoch);
+    }
+    Ok(epoch)
+}
+
 #[utoipa::path(get, path="/capabilities", responses((status=200, description="Encrypted-project formats and suites this server stores and checks", body=Value)))]
 async fn capabilities(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
     // The installation id clients bind their encryption keys to (not secret).
@@ -309,14 +334,24 @@ async fn insert_entry(
     Ok(index)
 }
 
-/// Grant, log and epoch bytes stay within the per-project budget.
+/// Grant, log, epoch, MLS, and sealed-thread bytes stay within the per-project budget.
 async fn budget(
     tx: &mut Transaction<'_, Postgres>,
     project: Uuid,
     adding: usize,
 ) -> Result<(), ApiError> {
-    let used: i64 = sqlx::query_scalar("select coalesce((select sum(octet_length(body)) from project_e2ee_log where project_id=$1),0)::bigint + coalesce((select sum(octet_length(record)) from project_key_epoch where project_id=$1),0)::bigint + coalesce((select sum(octet_length(grant_body)) from project_key_grant where project_id=$1),0)::bigint")
-        .bind(project).fetch_one(&mut **tx).await?;
+    let used: i64 = sqlx::query_scalar(
+        "select coalesce((select sum(octet_length(body)) from project_e2ee_log where project_id=$1),0)::bigint \
+         + coalesce((select sum(octet_length(record)) from project_key_epoch where project_id=$1),0)::bigint \
+         + coalesce((select sum(octet_length(grant_body)) from project_key_grant where project_id=$1),0)::bigint \
+         + coalesce((select sum(octet_length(body)) from project_mls_key_package where project_id=$1),0)::bigint \
+         + coalesce((select sum(octet_length(body)) from project_mls_commit where project_id=$1),0)::bigint \
+         + coalesce((select sum(octet_length(body)) from project_mls_welcome where project_id=$1),0)::bigint \
+         + coalesce((select sum(octet_length(sealed_body)) from project_sealed_thread where project_id=$1),0)::bigint",
+    )
+    .bind(project)
+    .fetch_one(&mut **tx)
+    .await?;
     if used + adding as i64 > PROJECT_KEY_BYTES {
         return Err(ApiError::StorageLimit);
     }
@@ -368,8 +403,14 @@ async fn status(
         .bind(id).fetch_optional(&mut *db).await?;
     let legacy: i64 = sqlx::query_scalar("select count(*) from document d where document_project(d.id)=$1 and d.deleted_at is null and d.encryption='none' and not exists(select 1 from document_storage s where s.document_id=d.id and s.block_hash_key='keyed')")
         .bind(id).fetch_one(&mut *db).await?;
+    let mls_epoch: i64 = sqlx::query_scalar(
+        "select coalesce(max(epoch), 0) from project_mls_commit where project_id=$1",
+    )
+    .bind(id)
+    .fetch_one(&mut *db)
+    .await?;
     Ok(Json(json!({
-        "mode": row.0, "current_epoch": row.1, "sealed_name": row.2, "escrow_required": row.3,
+        "mode": row.0, "current_epoch": row.1, "mls_epoch": mls_epoch, "sealed_name": row.2, "escrow_required": row.3,
         "agent_delegation": row.4, "rotation_pending": row.5,
         "retention_mode": row.6, "allow_compression": row.7, "group_key_mode": row.8,
         "log_head": head.map(|(i, h)| json!({"index": i, "hash": h})),
@@ -1357,6 +1398,14 @@ async fn set_policy(
         if !matches!(rm.as_str(), "standard" | "zk_delta_only") {
             return Err(bad("Choose standard or local-only private storage mode"));
         }
+        if retention == "zk_delta_only" && rm == "standard" {
+            return Err(coded(
+                StatusCode::CONFLICT,
+                "policy_downgrade_refused",
+                "Local-only original file storage cannot be downgraded back to standard mode.",
+                json!({"retention_mode": retention}),
+            ));
+        }
         if rm == "zk_delta_only" && enc_mode == "none" {
             return Err(coded(
                 StatusCode::UNPROCESSABLE_ENTITY,
@@ -1364,6 +1413,22 @@ async fn set_policy(
                 "Turn on project encryption before enabling local-only original file storage.",
                 json!({"mode": enc_mode}),
             ));
+        }
+        if rm == "zk_delta_only" && retention != "zk_delta_only" {
+            let plaintext_docs: i64 = sqlx::query_scalar(
+                "select count(*) from document d where document_project(d.id)=$1 and d.deleted_at is null and d.encryption='none' and not exists(select 1 from document_storage s where s.document_id=d.id and s.block_hash_key='keyed')",
+            )
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+            if plaintext_docs > 0 {
+                return Err(coded(
+                    StatusCode::CONFLICT,
+                    "legacy_plaintext",
+                    "Seal or remove all unencrypted files before enabling local-only private storage.",
+                    json!({"files": plaintext_docs}),
+                ));
+            }
         }
         retention = rm;
     }
@@ -1471,7 +1536,8 @@ async fn threads_create(
     if role == "viewer" {
         return Err(ApiError::Forbidden);
     }
-    let (enc_mode, current_epoch) = mode(&mut tx, id).await?;
+    let (enc_mode, _) = mode(&mut tx, id).await?;
+    let current_epoch = effective_epoch(&mut tx, id).await?;
     let (_, allow_compression) = retention_policy(&mut tx, id).await?;
     if enc_mode == "none" {
         return Err(coded(
@@ -1481,7 +1547,7 @@ async fn threads_create(
             json!({"mode": enc_mode}),
         ));
     }
-    if header.epoch as i64 > current_epoch as i64 {
+    if header.epoch as i64 > current_epoch {
         return Err(bad(
             "This note uses an access key version that has not been opened yet.",
         ));
@@ -1511,6 +1577,7 @@ async fn threads_create(
             return Err(bad("That file does not belong to this project"));
         }
     }
+    budget(&mut tx, id, body_bytes.len()).await?;
     let thread_id: Uuid = sqlx::query_scalar(
         "insert into project_sealed_thread(project_id,thread_kind,commit_address,document_id,node_id,author_id,author_key,epoch,sealed_body) values($1,$2,$3,$4,$5,$6,$7,$8,$9) returning id",
     )
@@ -1647,6 +1714,7 @@ async fn mls_key_package_publish(
     if !matches!(log.signer(&kp.signing_key), Some((who, _)) if who == auth.identity_id) {
         return Err(ApiError::Forbidden);
     }
+    budget(&mut tx, id, body.len()).await?;
     let pkg_id: Option<Uuid> = sqlx::query_scalar(
         "insert into project_mls_key_package(project_id,identity_id,signing_key,init_key,package_hash,body) values($1,$2,$3,$4,$5,$6) on conflict do nothing returning id",
     )
@@ -1743,10 +1811,14 @@ async fn mls_commit_append(
         return Err(bad("Too many member invitations in one update."));
     }
     let mut consumed_init_keys = Vec::new();
+    let mut seen_init_keys = BTreeSet::new();
     for p in &commit.proposals {
         if let engine_core::e2ee::mls::Proposal::Add { key_package } = p {
             if key_package.project != id {
                 return Err(bad("Added member key package belongs to another project."));
+            }
+            if !seen_init_keys.insert(key_package.init_key.clone()) {
+                return Err(bad("Duplicate key package in group key update."));
             }
             consumed_init_keys.push(key_package.init_key.clone());
         }
@@ -1767,7 +1839,7 @@ async fn mls_commit_append(
     let mut tx = s.pool.begin().await?;
     devices::account_lock(&mut tx, &auth).await?;
     let role = projects::lock(&mut tx, id, auth.identity_id).await?;
-    if role == "viewer" {
+    if !matches!(role.as_str(), "owner" | "manager") {
         return Err(ApiError::Forbidden);
     }
     let (enc_mode, _) = mode(&mut tx, id).await?;
@@ -1779,22 +1851,53 @@ async fn mls_commit_append(
             json!({"mode": enc_mode}),
         ));
     }
+    let group_key_mode: String =
+        sqlx::query_scalar("select group_key_mode from project_settings where space_id=$1")
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+    if group_key_mode != "mls_v1" {
+        return Err(coded(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "mode_mismatch",
+            "Enable large-team group key management in project policy before committing group key updates.",
+            json!({"group_key_mode": group_key_mode}),
+        ));
+    }
     own_key(&mut tx, auth.identity_id, &commit.signer_key).await?;
     let log = replay(&mut tx, id).await?;
-    if !matches!(log.signer(&commit.signer_key), Some((who, r)) if who == auth.identity_id && r != "viewer")
+    if !matches!(log.signer(&commit.signer_key), Some((who, r)) if who == auth.identity_id && matches!(r, "owner" | "manager"))
     {
         return Err(ApiError::Forbidden);
     }
+    for w in &input.welcomes {
+        if !log.members.contains_key(&w.recipient_identity)
+            || server_role(&mut tx, id, w.recipient_identity)
+                .await?
+                .is_none()
+        {
+            return Err(bad(
+                "Member invitation recipient is not an active member of this project.",
+            ));
+        }
+    }
 
-    // Strict monotonic epoch + previous commit hash check before DB trigger.
-    let latest: Option<(i64, String)> = sqlx::query_as(
-        "select epoch,commit_hash from project_mls_commit where project_id=$1 order by epoch desc limit 1",
+    // Strict monotonic epoch, group_id, and previous commit hash check before DB trigger.
+    let latest: Option<(i64, String, Uuid)> = sqlx::query_as(
+        "select epoch,commit_hash,group_id from project_mls_commit where project_id=$1 order by epoch desc limit 1",
     )
     .bind(id)
     .fetch_optional(&mut *tx)
     .await?;
-    let expected_epoch = latest.as_ref().map_or(1u64, |(e, _)| *e as u64 + 1);
-    let expected_prev = latest.as_ref().map(|(_, h)| h.as_str());
+    let expected_epoch = latest.as_ref().map_or(1u64, |(e, _, _)| *e as u64 + 1);
+    let expected_prev = latest.as_ref().map(|(_, h, _)| h.as_str());
+    if let Some((_, _, existing_group_id)) = &latest {
+        if commit.group_id != *existing_group_id {
+            return Err(bad(
+                "This group key update targets a different group than the active project group.",
+            ));
+        }
+    }
     if commit.epoch != expected_epoch || commit.prev_commit_hash.as_deref() != expected_prev {
         return Err(coded(
             StatusCode::CONFLICT,
@@ -1805,10 +1908,20 @@ async fn mls_commit_append(
     }
 
     let commit_body = serde_json::to_vec(commit).map_err(|e| ApiError::Internal(e.to_string()))?;
+    let mut welcome_bodies = Vec::with_capacity(input.welcomes.len());
+    let mut adding_bytes = commit_body.len();
+    for w in &input.welcomes {
+        let w_body = serde_json::to_vec(w).map_err(|e| ApiError::Internal(e.to_string()))?;
+        adding_bytes = adding_bytes.saturating_add(w_body.len());
+        welcome_bodies.push(w_body);
+    }
+    budget(&mut tx, id, adding_bytes).await?;
+
     sqlx::query(
-        "insert into project_mls_commit(project_id,epoch,commit_hash,prev_commit_hash,signer_key,body) values($1,$2,$3,$4,$5,$6)",
+        "insert into project_mls_commit(project_id,group_id,epoch,commit_hash,prev_commit_hash,signer_key,body) values($1,$2,$3,$4,$5,$6,$7)",
     )
     .bind(id)
+    .bind(commit.group_id)
     .bind(commit.epoch as i64)
     .bind(&commit_hash)
     .bind(&commit.prev_commit_hash)
@@ -1817,8 +1930,7 @@ async fn mls_commit_append(
     .execute(&mut *tx)
     .await?;
 
-    for w in &input.welcomes {
-        let w_body = serde_json::to_vec(w).map_err(|e| ApiError::Internal(e.to_string()))?;
+    for (w, w_body) in input.welcomes.iter().zip(welcome_bodies.iter()) {
         sqlx::query(
             "insert into project_mls_welcome(project_id,epoch,recipient_identity,recipient_key,sender_key,body) values($1,$2,$3,$4,$5,$6)",
         )
@@ -1827,26 +1939,27 @@ async fn mls_commit_append(
         .bind(w.recipient_identity)
         .bind(&w.recipient_key)
         .bind(&w.sender_key)
-        .bind(&w_body)
+        .bind(w_body)
         .execute(&mut *tx)
         .await?;
     }
     if !consumed_init_keys.is_empty() {
-        sqlx::query(
+        let res = sqlx::query(
             "update project_mls_key_package set consumed_at=now() where project_id=$1 and init_key=any($2) and consumed_at is null",
         )
         .bind(id)
         .bind(&consumed_init_keys)
         .execute(&mut *tx)
         .await?;
+        if res.rows_affected() != consumed_init_keys.len() as u64 {
+            return Err(coded(
+                StatusCode::CONFLICT,
+                "mls_key_package_unavailable",
+                "One or more member key packages were already used or do not exist. Fetch fresh key packages and try again.",
+                json!({"expected": consumed_init_keys.len(), "consumed": res.rows_affected()}),
+            ));
+        }
     }
-    sqlx::query(
-        "update project_settings set group_key_mode='mls_v1', current_epoch=greatest(current_epoch,$2) where space_id=$1",
-    )
-    .bind(id)
-    .bind(commit.epoch.min(1_000_000) as i32)
-    .execute(&mut *tx)
-    .await?;
     audit(
         &mut tx,
         auth.identity_id,
@@ -2046,7 +2159,8 @@ pub(crate) async fn check_commit(
                 "This project is not private and does not accept encrypted change commits.",
             ));
         }
-        if zk.epoch as i64 > epoch as i64 {
+        let max_epoch = effective_epoch(tx, project).await?;
+        if zk.epoch as i64 > max_epoch {
             return Err(bad(
                 "This commit uses an access key version that has not been opened yet.",
             ));
@@ -2187,15 +2301,31 @@ fn project_feature_for(rest: &str) -> Option<&'static str> {
     }
 }
 
+fn has_auth_credentials(headers: &axum::http::HeaderMap) -> bool {
+    let has_auth = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| !v.trim().is_empty());
+    let has_cookie = headers
+        .get(axum::http::header::COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| !v.trim().is_empty());
+    has_auth || has_cookie
+}
+
 /// Middleware: a request to a plaintext-only route of a sealed file, keyed-ledger file, or
 /// encrypted project gets `422 encrypted_project` with the feature and the alternative,
-/// before any handler runs.
+/// before any handler runs. Unauthenticated requests pass through so normal auth middleware
+/// returns `401` without leaking project/document existence or encryption status.
 pub(crate) async fn guard(
     State(pool): State<sqlx::PgPool>,
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
+    if !has_auth_credentials(request.headers()) {
+        return next.run(request).await;
+    }
     let method = request.method().clone();
     let path = request.uri().path();
     if let Some(tail) = path.strip_prefix("/projects/") {
@@ -2350,5 +2480,30 @@ mod guard_tests {
         ] {
             assert_eq!(project_feature_for(allowed), None, "{allowed}");
         }
+    }
+
+    #[test]
+    fn guard_requires_auth_credentials_before_checking_encryption_status() {
+        let mut headers = axum::http::HeaderMap::new();
+        assert!(!has_auth_credentials(&headers));
+
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            axum::http::HeaderValue::from_static("   "),
+        );
+        assert!(!has_auth_credentials(&headers));
+
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            axum::http::HeaderValue::from_static("Bearer token"),
+        );
+        assert!(has_auth_credentials(&headers));
+
+        let mut cookie_headers = axum::http::HeaderMap::new();
+        cookie_headers.insert(
+            axum::http::header::COOKIE,
+            axum::http::HeaderValue::from_static("session=abc"),
+        );
+        assert!(has_auth_credentials(&cookie_headers));
     }
 }

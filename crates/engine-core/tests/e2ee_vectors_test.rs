@@ -209,6 +209,25 @@ fn padding_buckets_match_the_vectors() {
             .copied()
             .find(|b| *b >= framed)
             .unwrap_or(framed);
+        if framed <= 65_536 {
+            assert_eq!(got, expected);
+        } else {
+            // Extended buckets (128 KiB..1 MiB) pad payloads > 64 KiB so exact lengths never leak.
+            assert_eq!(got, 131_072);
+        }
+    }
+    for (framed, expected) in [
+        (65_537, 131_072),
+        (131_072, 131_072),
+        (131_073, 262_144),
+        (262_145, 524_288),
+        (524_289, 1_048_576),
+    ] {
+        let got = seal::BUCKETS
+            .iter()
+            .copied()
+            .find(|b| *b >= framed)
+            .unwrap_or(framed);
         assert_eq!(got, expected);
     }
 }

@@ -26,12 +26,15 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use ring::signature::Ed25519KeyPair;
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "local")]
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
+#[cfg(feature = "local")]
+use zeroize::Zeroize;
 
 pub const MLS_VERSION: u8 = 1;
 pub const MLS_CIPHERSUITE: &str = "MLS_256_DHKEMX25519_AES256GCM_SHA256_Ed25519";
 pub const KEY_PACKAGE_SIG_DOMAIN: &[u8] = b"dynodoc.mls.key-package-sig\0v1\0";
+pub const UPDATE_PROPOSAL_SIG_DOMAIN: &[u8] = b"dynodoc.mls.update-proposal-sig\0v1\0";
 pub const COMMIT_SIG_DOMAIN: &[u8] = b"dynodoc.mls.commit-sig\0v1\0";
 pub const COMMIT_HASH_DOMAIN: &[u8] = b"dynodoc.mls.commit-hash\0v1\0";
 pub const WELCOME_SIG_DOMAIN: &[u8] = b"dynodoc.mls.welcome-sig\0v1\0";
@@ -217,6 +220,10 @@ pub enum TreeNode {
     Parent {
         /// X25519 public key (64 lowercase hex chars).
         encryption_key: String,
+        /// Newly added leaves under this parent that do not yet hold this parent's private key
+        /// (RFC 9420 §7.2 `unmerged_leaves`).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        unmerged_leaves: Vec<usize>,
     },
 }
 
@@ -224,7 +231,7 @@ impl TreeNode {
     pub fn encryption_key(&self) -> &str {
         match self {
             Self::Leaf(l) => &l.encryption_key,
-            Self::Parent { encryption_key } => encryption_key,
+            Self::Parent { encryption_key, .. } => encryption_key,
         }
     }
 }
@@ -311,7 +318,59 @@ pub enum Proposal {
     Update {
         leaf_index: usize,
         encryption_key: String,
+        /// Ed25519 signature by `tree[2 * leaf_index].signing_key` bound to
+        /// `(project, group_id, epoch, leaf_index, encryption_key)`.
+        signature: String,
     },
+}
+
+impl Proposal {
+    /// Canonical unsigned payload for an authenticated [`Proposal::Update`].
+    pub fn update_unsigned_payload(
+        project: Uuid,
+        group_id: Uuid,
+        epoch: u64,
+        leaf_index: usize,
+        encryption_key: &str,
+    ) -> Result<Vec<u8>, Error> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            project: Uuid,
+            group_id: Uuid,
+            epoch: u64,
+            leaf_index: usize,
+            encryption_key: &'a str,
+        }
+        canonical(&Body {
+            project,
+            group_id,
+            epoch,
+            leaf_index,
+            encryption_key,
+        })
+    }
+
+    /// Create a leaf-authenticated [`Proposal::Update`] signed by the leaf's Ed25519 key.
+    #[cfg(feature = "local")]
+    pub fn signed_update(
+        project: Uuid,
+        group_id: Uuid,
+        epoch: u64,
+        leaf_index: usize,
+        encryption_key: String,
+        signer: &Ed25519KeyPair,
+    ) -> Result<Self, Error> {
+        unhex::<32>(&encryption_key, "update encryption key")?;
+        let payload =
+            Self::update_unsigned_payload(project, group_id, epoch, leaf_index, &encryption_key)?;
+        let msg = [UPDATE_PROPOSAL_SIG_DOMAIN, &payload].concat();
+        let signature = sign(signer, &msg);
+        Ok(Self::Update {
+            leaf_index,
+            encryption_key,
+            signature,
+        })
+    }
 }
 
 /// One node along the committer's direct path: its new X25519 public key and one HPKE
@@ -424,8 +483,13 @@ impl MlsCommit {
         for p in &self.proposals {
             match p {
                 Proposal::Add { key_package } => key_package.validate_shape()?,
-                Proposal::Update { encryption_key, .. } => {
+                Proposal::Update {
+                    encryption_key,
+                    signature,
+                    ..
+                } => {
                     unhex::<32>(encryption_key, "update encryption key")?;
+                    unhex::<64>(signature, "update signature")?;
                 }
                 Proposal::Remove { .. } => {}
             }
@@ -571,17 +635,36 @@ fn tree_hash_node(tree: &[Option<TreeNode>], n_leaves: usize, x: usize) -> [u8; 
     } else {
         let l = tree_hash_node(tree, n_leaves, left(x));
         let r = tree_hash_node(tree, n_leaves, right(x, n_leaves));
-        let pk = match tree.get(x).and_then(|n| n.as_ref()) {
-            Some(TreeNode::Parent { encryption_key }) => encryption_key.as_bytes(),
-            _ => b"blank",
+        let (pk, unmerged): (&[u8], &[usize]) = match tree.get(x).and_then(|n| n.as_ref()) {
+            Some(TreeNode::Parent {
+                encryption_key,
+                unmerged_leaves,
+            }) => (encryption_key.as_bytes(), unmerged_leaves.as_slice()),
+            _ => (b"blank", &[]),
         };
-        sha256(&[
-            TREE_PARENT_HASH_DOMAIN,
-            &(x as u64).to_be_bytes(),
-            pk,
-            &l,
-            &r,
-        ])
+        if unmerged.is_empty() {
+            sha256(&[
+                TREE_PARENT_HASH_DOMAIN,
+                &(x as u64).to_be_bytes(),
+                pk,
+                &l,
+                &r,
+            ])
+        } else {
+            let mut unmerged_bytes = Vec::with_capacity(8 + unmerged.len() * 8);
+            unmerged_bytes.extend_from_slice(&(unmerged.len() as u64).to_be_bytes());
+            for &leaf_idx in unmerged {
+                unmerged_bytes.extend_from_slice(&(leaf_idx as u64).to_be_bytes());
+            }
+            sha256(&[
+                TREE_PARENT_HASH_DOMAIN,
+                &(x as u64).to_be_bytes(),
+                pk,
+                &l,
+                &r,
+                &unmerged_bytes,
+            ])
+        }
     }
 }
 
@@ -591,6 +674,67 @@ fn compute_tree_hash(tree: &[Option<TreeNode>], n_leaves: usize) -> [u8; 32] {
         return [0u8; 32];
     }
     tree_hash_node(tree, n_leaves, root(n_leaves))
+}
+
+#[cfg(feature = "local")]
+fn validate_tree(tree: &[Option<TreeNode>], n_leaves: usize) -> Result<(), Error> {
+    if n_leaves == 0 || n_leaves > MAX_GROUP_MEMBERS {
+        return Err(Error::Malformed("mls group size"));
+    }
+    if tree.len() != node_width(n_leaves) {
+        return Err(Error::Malformed("mls tree width"));
+    }
+    let mut seen_identities = BTreeSet::new();
+    let mut seen_signing_keys = BTreeSet::new();
+    let mut seen_encryption_keys = BTreeSet::new();
+    for (idx, slot) in tree.iter().enumerate() {
+        let Some(node) = slot else { continue };
+        if idx % 2 == 0 {
+            let TreeNode::Leaf(leaf) = node else {
+                return Err(Error::Malformed("mls leaf node slot"));
+            };
+            leaf.validate()?;
+            if !seen_identities.insert(leaf.identity)
+                || !seen_signing_keys.insert(leaf.signing_key.as_str())
+                || !seen_encryption_keys.insert(leaf.encryption_key.as_str())
+            {
+                return Err(Error::Refused("duplicate member or key in mls group"));
+            }
+        } else {
+            let TreeNode::Parent {
+                encryption_key,
+                unmerged_leaves,
+            } = node
+            else {
+                return Err(Error::Malformed("mls parent node slot"));
+            };
+            unhex::<32>(encryption_key, "mls parent encryption key")?;
+            let mut prev: Option<usize> = None;
+            for &leaf_idx in unmerged_leaves {
+                if leaf_idx >= n_leaves || prev.is_some_and(|p| p >= leaf_idx) {
+                    return Err(Error::Malformed("mls unmerged leaves"));
+                }
+                prev = Some(leaf_idx);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "local")]
+fn unmerged_for_parent(added_leaves: &[usize], parent_node: usize, n_leaves: usize) -> Vec<usize> {
+    let mut out: Vec<usize> = added_leaves
+        .iter()
+        .copied()
+        .filter(|&leaf_idx| {
+            leaf_idx
+                .checked_mul(2)
+                .is_some_and(|leaf_node| direct_path(leaf_node, n_leaves).contains(&parent_node))
+        })
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
 }
 
 #[cfg(feature = "local")]
@@ -610,11 +754,21 @@ fn resolution(
             _ => Vec::new(),
         };
     }
-    if matches!(
-        tree.get(x).and_then(|n| n.as_ref()),
-        Some(TreeNode::Parent { .. })
-    ) {
-        return vec![x];
+    if let Some(TreeNode::Parent {
+        unmerged_leaves, ..
+    }) = tree.get(x).and_then(|n| n.as_ref())
+    {
+        let mut res = vec![x];
+        for &leaf_idx in unmerged_leaves {
+            if !excluded_leaves.contains(&leaf_idx) {
+                if let Some(leaf_node) = leaf_idx.checked_mul(2) {
+                    if matches!(tree.get(leaf_node), Some(Some(TreeNode::Leaf(_)))) {
+                        res.push(leaf_node);
+                    }
+                }
+            }
+        }
+        return res;
     }
     let mut res = resolution(tree, n_leaves, left(x), excluded_leaves);
     res.extend(resolution(
@@ -700,6 +854,39 @@ impl KeyPackageBundle {
     }
 }
 
+/// Persistent local state snapshot of an [`MlsGroup`] (written with 0600 permissions by clients).
+/// Contains only the current epoch's forward-secure state (never one-time Welcome `init_private`).
+#[cfg(feature = "local")]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MlsGroupSnapshot {
+    pub version: u8,
+    pub project: Uuid,
+    pub group_id: Uuid,
+    pub epoch: u64,
+    pub my_leaf: usize,
+    pub n_leaves: usize,
+    pub tree: Vec<Option<TreeNode>>,
+    /// Hex-encoded 32-byte X25519 private keys along `my_leaf`'s path (`node_index -> secret_hex`).
+    pub path_keys: BTreeMap<usize, String>,
+    pub init_secret: String,
+    pub epoch_root: String,
+    pub transcript_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_commit_hash: Option<String>,
+}
+
+#[cfg(feature = "local")]
+impl Drop for MlsGroupSnapshot {
+    fn drop(&mut self) {
+        for v in self.path_keys.values_mut() {
+            v.zeroize();
+        }
+        self.init_secret.zeroize();
+        self.epoch_root.zeroize();
+    }
+}
+
 /// Local member state of an RFC 9420 TreeKEM group.
 #[cfg(feature = "local")]
 pub struct MlsGroup {
@@ -742,8 +929,9 @@ impl MlsGroup {
         let tree_hash = compute_tree_hash(&tree, 1);
         let transcript_hash = [0u8; 32];
         let ctx = group_context_bytes(project, group_id, 0, &tree_hash, &transcript_hash);
-        let epoch_secret = hkdf_32(init_secret.as_bytes(), &[], &[EPOCH_SECRET_INFO, &ctx])?;
+        let mut epoch_secret = hkdf_32(init_secret.as_bytes(), &[], &[EPOCH_SECRET_INFO, &ctx])?;
         let epoch_root = Key::from_bytes(hkdf_32(&epoch_secret, &[], &[EXPORTER_ROOT_INFO, &ctx])?);
+        epoch_secret.zeroize();
         Ok(Self {
             project,
             group_id,
@@ -756,6 +944,94 @@ impl MlsGroup {
             epoch_root,
             transcript_hash,
             last_commit_hash: None,
+        })
+    }
+
+    /// Export current forward-secure MLS state for durable local storage (0600 file).
+    pub fn export_snapshot(&self) -> Result<MlsGroupSnapshot, Error> {
+        let mut path_keys = BTreeMap::new();
+        for (&node_idx, key) in &self.path_keys {
+            path_keys.insert(node_idx, hex(key.secret()?.as_bytes()));
+        }
+        Ok(MlsGroupSnapshot {
+            version: MLS_VERSION,
+            project: self.project,
+            group_id: self.group_id,
+            epoch: self.epoch,
+            my_leaf: self.my_leaf,
+            n_leaves: self.n_leaves,
+            tree: self.tree.clone(),
+            path_keys,
+            init_secret: hex(self.init_secret.as_bytes()),
+            epoch_root: hex(self.epoch_root.as_bytes()),
+            transcript_hash: hex(&self.transcript_hash),
+            last_commit_hash: self.last_commit_hash.map(|h| hex(&h)),
+        })
+    }
+
+    /// Restore an [`MlsGroup`] from a persisted [`MlsGroupSnapshot`], validating tree shape,
+    /// bounds, and path key consistency.
+    pub fn from_snapshot(snapshot: &MlsGroupSnapshot) -> Result<Self, Error> {
+        if snapshot.version != MLS_VERSION {
+            return Err(Error::Unsupported("mls snapshot version"));
+        }
+        if snapshot.project.is_nil() || snapshot.group_id.is_nil() {
+            return Err(Error::Malformed("mls group identifiers"));
+        }
+        validate_tree(&snapshot.tree, snapshot.n_leaves)?;
+        if snapshot.my_leaf >= snapshot.n_leaves {
+            return Err(Error::Malformed("mls leaf index"));
+        }
+        let my_node = snapshot
+            .my_leaf
+            .checked_mul(2)
+            .ok_or(Error::Malformed("mls leaf index"))?;
+        if !matches!(snapshot.tree.get(my_node), Some(Some(TreeNode::Leaf(_)))) {
+            return Err(Error::Refused("snapshot leaf is blank"));
+        }
+        if (snapshot.epoch == 0) != snapshot.last_commit_hash.is_none() {
+            return Err(Error::Malformed("mls snapshot epoch"));
+        }
+        let mut path_keys = BTreeMap::new();
+        for (&node_idx, secret_hex) in &snapshot.path_keys {
+            let Some(Some(tree_node)) = snapshot.tree.get(node_idx) else {
+                return Err(Error::Malformed("mls snapshot path key node"));
+            };
+            let mut raw = unhex::<32>(secret_hex, "mls snapshot path key")?;
+            let dev = DeviceKey::from_secret(&Key::from_bytes(raw))?;
+            raw.zeroize();
+            if dev.public_hex() != tree_node.encryption_key() {
+                return Err(Error::Authentication);
+            }
+            path_keys.insert(node_idx, dev);
+        }
+        if !path_keys.contains_key(&my_node) {
+            return Err(Error::Malformed("mls snapshot missing leaf key"));
+        }
+        let mut init_raw = unhex::<32>(&snapshot.init_secret, "mls init secret")?;
+        let init_secret = Key::from_bytes(init_raw);
+        init_raw.zeroize();
+        let mut root_raw = unhex::<32>(&snapshot.epoch_root, "mls epoch root")?;
+        let epoch_root = Key::from_bytes(root_raw);
+        root_raw.zeroize();
+        let transcript_hash = unhex::<32>(&snapshot.transcript_hash, "mls transcript hash")?;
+        let last_commit_hash = snapshot
+            .last_commit_hash
+            .as_deref()
+            .map(|h| unhex::<32>(h, "mls last commit hash"))
+            .transpose()?;
+        Ok(Self {
+            project: snapshot.project,
+            group_id: snapshot.group_id,
+            epoch: snapshot.epoch,
+            my_leaf: snapshot.my_leaf,
+            n_leaves: snapshot.n_leaves,
+            tree: snapshot.tree.clone(),
+            path_keys,
+            init_secret,
+            epoch_root,
+            transcript_hash,
+            last_commit_hash,
         })
     }
 
@@ -780,7 +1056,10 @@ impl MlsGroup {
 
     pub fn active_members(&self) -> usize {
         (0..self.n_leaves)
-            .filter(|i| matches!(self.tree.get(2 * i), Some(Some(TreeNode::Leaf(_)))))
+            .filter(|i| {
+                i.checked_mul(2)
+                    .is_some_and(|idx| matches!(self.tree.get(idx), Some(Some(TreeNode::Leaf(_)))))
+            })
             .count()
     }
 
@@ -789,6 +1068,9 @@ impl MlsGroup {
     }
 
     fn apply_proposals_to_tree(
+        project: Uuid,
+        group_id: Uuid,
+        epoch: u64,
         tree: &mut Vec<Option<TreeNode>>,
         n_leaves: &mut usize,
         proposals: &[Proposal],
@@ -798,9 +1080,26 @@ impl MlsGroup {
             match proposal {
                 Proposal::Add { key_package } => {
                     key_package.verify()?;
+                    if key_package.project != project {
+                        return Err(Error::Refused("key package belongs to another project"));
+                    }
+                    for i in 0..*n_leaves {
+                        let node_idx =
+                            i.checked_mul(2).ok_or(Error::Malformed("mls leaf index"))?;
+                        if let Some(Some(TreeNode::Leaf(existing))) = tree.get(node_idx) {
+                            if existing.identity == key_package.identity
+                                || existing.signing_key == key_package.signing_key
+                                || existing.encryption_key == key_package.leaf_key
+                            {
+                                return Err(Error::Refused("duplicate member or key in mls group"));
+                            }
+                        }
+                    }
                     // Place into first blank leaf slot, or append a new leaf.
-                    let slot =
-                        (0..*n_leaves).find(|&i| tree.get(2 * i).is_none_or(Option::is_none));
+                    let slot = (0..*n_leaves).find(|&i| {
+                        i.checked_mul(2)
+                            .is_some_and(|idx| tree.get(idx).is_none_or(Option::is_none))
+                    });
                     let leaf_idx = match slot {
                         Some(i) => i,
                         None => {
@@ -816,18 +1115,31 @@ impl MlsGroup {
                             idx
                         }
                     };
-                    tree[2 * leaf_idx] = Some(TreeNode::Leaf(LeafNode {
+                    let node_idx = leaf_idx
+                        .checked_mul(2)
+                        .ok_or(Error::Malformed("mls leaf index"))?;
+                    tree[node_idx] = Some(TreeNode::Leaf(LeafNode {
                         identity: key_package.identity,
                         signing_key: key_package.signing_key.clone(),
                         encryption_key: key_package.leaf_key.clone(),
                     }));
+                    // Blank every ancestor along the inserted leaf's direct path so subsequent
+                    // commits from any other subtree always resolve down to the new member.
+                    for p in direct_path(node_idx, *n_leaves) {
+                        if let Some(ancestor) = tree.get_mut(p) {
+                            *ancestor = None;
+                        }
+                    }
                     added.push((leaf_idx, key_package.clone()));
                 }
                 Proposal::Remove { leaf_index } => {
-                    let node_idx = 2 * (*leaf_index);
-                    if *leaf_index >= *n_leaves
-                        || !matches!(tree.get(node_idx), Some(Some(TreeNode::Leaf(_))))
-                    {
+                    if *leaf_index >= *n_leaves {
+                        return Err(Error::Refused("cannot remove missing member"));
+                    }
+                    let node_idx = leaf_index
+                        .checked_mul(2)
+                        .ok_or(Error::Malformed("mls leaf index"))?;
+                    if !matches!(tree.get(node_idx), Some(Some(TreeNode::Leaf(_)))) {
                         return Err(Error::Refused("cannot remove missing member"));
                     }
                     tree[node_idx] = None;
@@ -840,13 +1152,45 @@ impl MlsGroup {
                 Proposal::Update {
                     leaf_index,
                     encryption_key,
+                    signature,
                 } => {
                     unhex::<32>(encryption_key, "update encryption key")?;
-                    let node_idx = 2 * (*leaf_index);
-                    let Some(Some(TreeNode::Leaf(leaf))) = tree.get_mut(node_idx) else {
+                    unhex::<64>(signature, "update signature")?;
+                    if *leaf_index >= *n_leaves {
                         return Err(Error::Refused("cannot update missing member"));
+                    }
+                    let node_idx = leaf_index
+                        .checked_mul(2)
+                        .ok_or(Error::Malformed("mls leaf index"))?;
+                    let leaf_signing_key = match tree.get(node_idx) {
+                        Some(Some(TreeNode::Leaf(leaf))) => leaf.signing_key.clone(),
+                        _ => return Err(Error::Refused("cannot update missing member")),
                     };
-                    leaf.encryption_key = encryption_key.clone();
+                    let payload = Proposal::update_unsigned_payload(
+                        project,
+                        group_id,
+                        epoch,
+                        *leaf_index,
+                        encryption_key,
+                    )?;
+                    let msg = [UPDATE_PROPOSAL_SIG_DOMAIN, &payload].concat();
+                    verify(&leaf_signing_key, &msg, signature)
+                        .map_err(|_| Error::Authentication)?;
+                    for i in 0..*n_leaves {
+                        if i == *leaf_index {
+                            continue;
+                        }
+                        let other_idx =
+                            i.checked_mul(2).ok_or(Error::Malformed("mls leaf index"))?;
+                        if let Some(Some(TreeNode::Leaf(existing))) = tree.get(other_idx) {
+                            if existing.encryption_key == *encryption_key {
+                                return Err(Error::Refused("duplicate member or key in mls group"));
+                            }
+                        }
+                    }
+                    if let Some(Some(TreeNode::Leaf(leaf))) = tree.get_mut(node_idx) {
+                        leaf.encryption_key = encryption_key.clone();
+                    }
                     for p in direct_path(node_idx, *n_leaves) {
                         if let Some(slot) = tree.get_mut(p) {
                             *slot = None;
@@ -866,7 +1210,13 @@ impl MlsGroup {
         signer: &Ed25519KeyPair,
         created_at_ms: i64,
     ) -> Result<(MlsCommit, Vec<MlsWelcome>), Error> {
-        let my_node = 2 * self.my_leaf;
+        if self.my_leaf >= self.n_leaves {
+            return Err(Error::Malformed("mls leaf index"));
+        }
+        let my_node = self
+            .my_leaf
+            .checked_mul(2)
+            .ok_or(Error::Malformed("mls leaf index"))?;
         let my_sig_hex = public_hex(signer);
         match self.tree.get(my_node).and_then(|n| n.as_ref()) {
             Some(TreeNode::Leaf(l)) if l.signing_key == my_sig_hex => {}
@@ -875,7 +1225,14 @@ impl MlsGroup {
 
         let mut next_tree = self.tree.clone();
         let mut next_n = self.n_leaves;
-        let added = Self::apply_proposals_to_tree(&mut next_tree, &mut next_n, &proposals)?;
+        let added = Self::apply_proposals_to_tree(
+            self.project,
+            self.group_id,
+            self.epoch,
+            &mut next_tree,
+            &mut next_n,
+            &proposals,
+        )?;
         if !matches!(next_tree.get(my_node), Some(Some(TreeNode::Leaf(_)))) {
             return Err(Error::Refused("committer cannot remove itself"));
         }
@@ -895,16 +1252,20 @@ impl MlsGroup {
         let cpath = copath(my_node, next_n);
         let mut derived_path: Vec<(usize, [u8; 32], DeviceKey)> = Vec::with_capacity(dpath.len());
         for &p_node in &dpath {
-            path_secret = step_path_secret(&path_secret)?;
+            let next_secret = step_path_secret(&path_secret)?;
+            path_secret.zeroize();
+            path_secret = next_secret;
             let priv_k = node_key_from_path_secret(&path_secret)?;
             next_tree[p_node] = Some(TreeNode::Parent {
                 encryption_key: priv_k.public_hex(),
+                unmerged_leaves: unmerged_for_parent(&added_leaves, p_node, next_n),
             });
             derived_path.push((p_node, path_secret, priv_k));
         }
 
-        let commit_secret = hkdf_32(&path_secret, &[], &[COMMIT_SECRET_INFO])?;
-        let next_epoch = self.epoch + 1;
+        let mut commit_secret = hkdf_32(&path_secret, &[], &[COMMIT_SECRET_INFO])?;
+        path_secret.zeroize();
+        let next_epoch = self.epoch.checked_add(1).ok_or(Error::Limit("epoch"))?;
         let next_tree_hash = compute_tree_hash(&next_tree, next_n);
         let next_transcript = sha256(&[
             TRANSCRIPT_HASH_DOMAIN,
@@ -922,7 +1283,8 @@ impl MlsGroup {
 
         // Encrypt each path secret to the O(log N) copath resolution nodes (excluding newly added leaves).
         let mut update_nodes = Vec::with_capacity(derived_path.len());
-        for ((p_node, p_secret, priv_k), &co_node) in derived_path.into_iter().zip(cpath.iter()) {
+        for ((p_node, mut p_secret, priv_k), &co_node) in derived_path.into_iter().zip(cpath.iter())
+        {
             let pub_hex = priv_k.public_hex();
             new_path_keys.insert(p_node, priv_k);
             let targets = resolution(&next_tree, next_n, co_node, &added_leaves);
@@ -936,6 +1298,7 @@ impl MlsGroup {
                 let ct = hpke_seal(&target_pk, PATH_ENCRYPT_INFO, &ctx, &p_secret, None)?;
                 encrypted_path_secrets.push((target_node, STANDARD.encode(ct)));
             }
+            p_secret.zeroize();
             update_nodes.push(UpdatePathNode {
                 node_index: p_node,
                 encryption_key: pub_hex,
@@ -944,18 +1307,21 @@ impl MlsGroup {
         }
 
         // Advance RFC 9420 key schedule.
-        let joiner_secret = hkdf_32(
+        let mut joiner_secret = hkdf_32(
             &commit_secret,
             self.init_secret.as_bytes(),
             &[JOINER_SECRET_INFO, &ctx],
         )?;
-        let epoch_secret = hkdf_32(&joiner_secret, &[], &[EPOCH_SECRET_INFO, &ctx])?;
+        commit_secret.zeroize();
+        let mut epoch_secret = hkdf_32(&joiner_secret, &[], &[EPOCH_SECRET_INFO, &ctx])?;
         let next_init_secret =
             Key::from_bytes(hkdf_32(&epoch_secret, &[], &[INIT_SECRET_INFO, &ctx])?);
-        let conf_key = hkdf_32(&epoch_secret, &[], &[CONFIRMATION_KEY_INFO, &ctx])?;
+        let mut conf_key = hkdf_32(&epoch_secret, &[], &[CONFIRMATION_KEY_INFO, &ctx])?;
         let conf_tag = confirmation_tag(&conf_key, &ctx);
+        conf_key.zeroize();
         let next_epoch_root =
             Key::from_bytes(hkdf_32(&epoch_secret, &[], &[EXPORTER_ROOT_INFO, &ctx])?);
+        epoch_secret.zeroize();
 
         let mut commit = MlsCommit {
             version: MLS_VERSION,
@@ -983,7 +1349,7 @@ impl MlsGroup {
         // Produce Welcome envelopes for every newly added member.
         let mut welcomes = Vec::with_capacity(added.len());
         for (leaf_idx, kp) in added {
-            let secrets = WelcomeSecrets {
+            let mut secrets = WelcomeSecrets {
                 leaf_index: leaf_idx,
                 joiner_secret: hex(&joiner_secret),
                 transcript_hash: hex(&next_transcript),
@@ -992,10 +1358,13 @@ impl MlsGroup {
                 tree: next_tree.clone(),
                 confirmation_tag: hex(&conf_tag),
             };
-            let plain = serde_json::to_vec(&secrets).map_err(|_| Error::Malformed("welcome"))?;
+            let mut plain =
+                serde_json::to_vec(&secrets).map_err(|_| Error::Malformed("welcome"))?;
+            secrets.joiner_secret.zeroize();
             let recipient_pk = unhex::<32>(&kp.init_key, "init key")?;
             let w_aad = welcome_aad(self.project, self.group_id, next_epoch, &kp.init_key);
             let ct = hpke_seal(&recipient_pk, WELCOME_HPKE_INFO, &w_aad, &plain, None)?;
+            plain.zeroize();
             let mut welcome = MlsWelcome {
                 version: MLS_VERSION,
                 cipher_suite: MLS_CIPHERSUITE.into(),
@@ -1012,6 +1381,7 @@ impl MlsGroup {
             welcome.signature = sign(signer, &wmsg);
             welcomes.push(welcome);
         }
+        joiner_secret.zeroize();
 
         // Commit state locally (wiping previous epoch's init_secret automatically on Drop!).
         self.epoch = next_epoch;
@@ -1043,21 +1413,37 @@ impl MlsGroup {
         let ct = STANDARD
             .decode(&welcome.encrypted_group_info)
             .map_err(|_| Error::Malformed("welcome ciphertext"))?;
-        // AAD uses the group context; reconstruct after peeking? Wait — HPKE AAD was `ctx`!
-        // Wait: the joiner doesn't know `tree_hash`/`transcript_hash` before opening `WelcomeSecrets`,
-        // so Welcome HPKE AAD binds the public header `(project, group_id, epoch, recipient_key)`!
-        // Let's check: wait — in `commit()`, we passed `&ctx`! We must use the exact same
-        // welcome AAD on both sides: `(project, group_id, epoch, recipient_key)`!
         let welcome_aad = welcome_aad(
             welcome.project,
             welcome.group_id,
             welcome.epoch,
             &welcome.recipient_key,
         );
-        let plain = hpke_open(&bundle.init_private, WELCOME_HPKE_INFO, &welcome_aad, &ct)?;
-        let secrets: WelcomeSecrets =
-            serde_json::from_slice(&plain).map_err(|_| Error::Malformed("welcome secrets"))?;
-        let joiner_secret = unhex::<32>(&secrets.joiner_secret, "joiner secret")?;
+        let mut plain = hpke_open(&bundle.init_private, WELCOME_HPKE_INFO, &welcome_aad, &ct)?;
+        let parsed: Result<WelcomeSecrets, _> = serde_json::from_slice(&plain);
+        plain.zeroize();
+        let mut secrets = parsed.map_err(|_| Error::Malformed("welcome secrets"))?;
+        validate_tree(&secrets.tree, secrets.n_leaves)?;
+        if secrets.leaf_index >= secrets.n_leaves {
+            secrets.joiner_secret.zeroize();
+            return Err(Error::Malformed("mls leaf index"));
+        }
+        let my_node = secrets
+            .leaf_index
+            .checked_mul(2)
+            .ok_or(Error::Malformed("mls leaf index"))?;
+        match secrets.tree.get(my_node).and_then(|n| n.as_ref()) {
+            Some(TreeNode::Leaf(l))
+                if l.identity == bundle.package.identity
+                    && l.signing_key == bundle.package.signing_key
+                    && l.encryption_key == bundle.package.leaf_key => {}
+            _ => {
+                secrets.joiner_secret.zeroize();
+                return Err(Error::Refused("welcome tree does not match member leaf"));
+            }
+        }
+        let mut joiner_secret = unhex::<32>(&secrets.joiner_secret, "joiner secret")?;
+        secrets.joiner_secret.zeroize();
         let transcript_hash = unhex::<32>(&secrets.transcript_hash, "transcript hash")?;
         let last_commit_hash = unhex::<32>(&secrets.last_commit_hash, "last commit hash")?;
         let tree_hash = compute_tree_hash(&secrets.tree, secrets.n_leaves);
@@ -1068,22 +1454,19 @@ impl MlsGroup {
             &tree_hash,
             &transcript_hash,
         );
-        let epoch_secret = hkdf_32(&joiner_secret, &[], &[EPOCH_SECRET_INFO, &ctx])?;
+        let mut epoch_secret = hkdf_32(&joiner_secret, &[], &[EPOCH_SECRET_INFO, &ctx])?;
+        joiner_secret.zeroize();
         let init_secret = Key::from_bytes(hkdf_32(&epoch_secret, &[], &[INIT_SECRET_INFO, &ctx])?);
-        let conf_key = hkdf_32(&epoch_secret, &[], &[CONFIRMATION_KEY_INFO, &ctx])?;
+        let mut conf_key = hkdf_32(&epoch_secret, &[], &[CONFIRMATION_KEY_INFO, &ctx])?;
         let expected_tag = hex(&confirmation_tag(&conf_key, &ctx));
+        conf_key.zeroize();
         if expected_tag != secrets.confirmation_tag {
+            epoch_secret.zeroize();
             return Err(Error::Authentication);
         }
         let epoch_root = Key::from_bytes(hkdf_32(&epoch_secret, &[], &[EXPORTER_ROOT_INFO, &ctx])?);
+        epoch_secret.zeroize();
 
-        let my_node = 2 * secrets.leaf_index;
-        match secrets.tree.get(my_node).and_then(|n| n.as_ref()) {
-            Some(TreeNode::Leaf(l))
-                if l.identity == bundle.package.identity
-                    && l.encryption_key == bundle.package.leaf_key => {}
-            _ => return Err(Error::Refused("welcome tree does not match member leaf")),
-        }
         let mut path_keys = BTreeMap::new();
         path_keys.insert(
             my_node,
@@ -1110,14 +1493,21 @@ impl MlsGroup {
     /// removed, or confirmation tag mismatches.
     pub fn apply_commit(&mut self, commit: &MlsCommit) -> Result<(), Error> {
         commit.verify()?;
+        let expected_epoch = self.epoch.checked_add(1).ok_or(Error::Limit("epoch"))?;
         if commit.project != self.project
             || commit.group_id != self.group_id
-            || commit.epoch != self.epoch + 1
+            || commit.epoch != expected_epoch
             || commit.prev_commit_hash != self.last_commit_hash.map(|h| hex(&h))
         {
             return Err(Error::Refused("mls commit epoch or chain mismatch"));
         }
-        let committer_node = 2 * commit.committer_leaf;
+        if commit.committer_leaf >= self.n_leaves || self.my_leaf >= self.n_leaves {
+            return Err(Error::Refused("mls commit leaf index out of bounds"));
+        }
+        let committer_node = commit
+            .committer_leaf
+            .checked_mul(2)
+            .ok_or(Error::Malformed("mls leaf index"))?;
         match self.tree.get(committer_node).and_then(|n| n.as_ref()) {
             Some(TreeNode::Leaf(l)) if l.signing_key == commit.signer_key => {}
             _ => return Err(Error::Refused("mls commit signer does not match leaf")),
@@ -1125,9 +1515,20 @@ impl MlsGroup {
 
         let mut next_tree = self.tree.clone();
         let mut next_n = self.n_leaves;
-        Self::apply_proposals_to_tree(&mut next_tree, &mut next_n, &commit.proposals)?;
+        let added = Self::apply_proposals_to_tree(
+            self.project,
+            self.group_id,
+            self.epoch,
+            &mut next_tree,
+            &mut next_n,
+            &commit.proposals,
+        )?;
+        let added_leaves: Vec<usize> = added.iter().map(|(idx, _)| *idx).collect();
 
-        let my_node = 2 * self.my_leaf;
+        let my_node = self
+            .my_leaf
+            .checked_mul(2)
+            .ok_or(Error::Malformed("mls leaf index"))?;
         if !matches!(next_tree.get(my_node), Some(Some(TreeNode::Leaf(_)))) {
             return Err(Error::Refused("member removed from group"));
         }
@@ -1146,6 +1547,7 @@ impl MlsGroup {
             }
             next_tree[*expected_node] = Some(TreeNode::Parent {
                 encryption_key: path_node.encryption_key.clone(),
+                unmerged_leaves: unmerged_for_parent(&added_leaves, *expected_node, next_n),
             });
         }
 
@@ -1184,11 +1586,10 @@ impl MlsGroup {
                 let ct = STANDARD
                     .decode(ct_b64)
                     .map_err(|_| Error::Malformed("path secret ciphertext"))?;
-                let plain = hpke_open(priv_key, PATH_ENCRYPT_INFO, &ctx, &ct)?;
-                let arr: [u8; 32] = plain
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| Error::Malformed("path secret length"))?;
+                let mut plain = hpke_open(priv_key, PATH_ENCRYPT_INFO, &ctx, &ct)?;
+                let parsed: Result<[u8; 32], _> = plain.as_slice().try_into();
+                plain.zeroize();
+                let arr = parsed.map_err(|_| Error::Malformed("path secret length"))?;
                 recovered_secret = Some(arr);
                 break;
             }
@@ -1196,7 +1597,7 @@ impl MlsGroup {
         let mut path_secret = recovered_secret.ok_or(Error::Authentication)?;
 
         // Derive private keys from LCA up to root and verify every public key matches UpdatePath!
-        // Drop any previously held ancestor key that was blanked by a Remove/Update proposal.
+        // Drop any previously held ancestor key that was blanked by a Remove/Update/Add proposal.
         let mut updated_keys = BTreeMap::new();
         for (k, v) in &self.path_keys {
             if !dpath[lca_pos..].contains(k) && next_tree.get(*k).is_some_and(Option::is_some) {
@@ -1205,32 +1606,41 @@ impl MlsGroup {
         }
         for (step, &node_idx) in dpath.iter().enumerate().skip(lca_pos) {
             if step > lca_pos {
-                path_secret = step_path_secret(&path_secret)?;
+                let next_secret = step_path_secret(&path_secret)?;
+                path_secret.zeroize();
+                path_secret = next_secret;
             }
             let priv_k = node_key_from_path_secret(&path_secret)?;
             let expected_pub = &commit.update_path.nodes[step].encryption_key;
             if &priv_k.public_hex() != expected_pub {
+                path_secret.zeroize();
                 return Err(Error::Authentication);
             }
             updated_keys.insert(node_idx, priv_k);
         }
 
-        let commit_secret = hkdf_32(&path_secret, &[], &[COMMIT_SECRET_INFO])?;
-        let joiner_secret = hkdf_32(
+        let mut commit_secret = hkdf_32(&path_secret, &[], &[COMMIT_SECRET_INFO])?;
+        path_secret.zeroize();
+        let mut joiner_secret = hkdf_32(
             &commit_secret,
             self.init_secret.as_bytes(),
             &[JOINER_SECRET_INFO, &ctx],
         )?;
-        let epoch_secret = hkdf_32(&joiner_secret, &[], &[EPOCH_SECRET_INFO, &ctx])?;
+        commit_secret.zeroize();
+        let mut epoch_secret = hkdf_32(&joiner_secret, &[], &[EPOCH_SECRET_INFO, &ctx])?;
+        joiner_secret.zeroize();
         let next_init_secret =
             Key::from_bytes(hkdf_32(&epoch_secret, &[], &[INIT_SECRET_INFO, &ctx])?);
-        let conf_key = hkdf_32(&epoch_secret, &[], &[CONFIRMATION_KEY_INFO, &ctx])?;
+        let mut conf_key = hkdf_32(&epoch_secret, &[], &[CONFIRMATION_KEY_INFO, &ctx])?;
         let expected_tag = hex(&confirmation_tag(&conf_key, &ctx));
+        conf_key.zeroize();
         if expected_tag != commit.confirmation_tag {
+            epoch_secret.zeroize();
             return Err(Error::Authentication);
         }
         let next_epoch_root =
             Key::from_bytes(hkdf_32(&epoch_secret, &[], &[EXPORTER_ROOT_INFO, &ctx])?);
+        epoch_secret.zeroize();
         let commit_hash = commit.hash()?;
 
         self.epoch = commit.epoch;
@@ -1521,5 +1931,299 @@ mod tests {
             &sealed
         )
         .is_err());
+    }
+
+    #[test]
+    fn blank_slot_add_does_not_lock_out_new_member_on_subsequent_commits() {
+        let project = Uuid::from_u128(0x9500);
+        let group_id = Uuid::from_u128(0x9501);
+        let signers: Vec<Ed25519KeyPair> = (1..=6u16).map(signer).collect();
+        let ids: Vec<Uuid> = (0..6u128).map(|i| Uuid::from_u128(5000 + i)).collect();
+
+        // Build 4-member group (leaves 0, 1, 2, 3).
+        let mut m0 = MlsGroup::create(project, group_id, ids[0], &signers[0]).unwrap();
+        let bundles: Vec<KeyPackageBundle> = (1..4)
+            .map(|i| KeyPackageBundle::generate(project, ids[i], &signers[i], 1000).unwrap())
+            .collect();
+        let (c1, w1) = m0
+            .commit(
+                bundles
+                    .iter()
+                    .map(|b| Proposal::Add {
+                        key_package: b.package.clone(),
+                    })
+                    .collect(),
+                &signers[0],
+                1001,
+            )
+            .unwrap();
+        c1.verify().unwrap();
+        let sig0 = public_hex(&signers[0]);
+        let mut m1 = MlsGroup::from_welcome(&w1[0], &bundles[0], &sig0).unwrap();
+        let mut m2 = MlsGroup::from_welcome(&w1[1], &bundles[1], &sig0).unwrap();
+        let mut m3 = MlsGroup::from_welcome(&w1[2], &bundles[2], &sig0).unwrap();
+
+        // Remove leaf 1 (m1).
+        let (c2, _) = m2
+            .commit(vec![Proposal::Remove { leaf_index: 1 }], &signers[2], 1002)
+            .unwrap();
+        m0.apply_commit(&c2).unwrap();
+        m3.apply_commit(&c2).unwrap();
+        assert!(m1.apply_commit(&c2).is_err());
+
+        // Sibling leaf 0 commits, populating parent node 1 (parent of leaves 0 & 1).
+        let (c3, _) = m0.commit(vec![], &signers[0], 1003).unwrap();
+        m2.apply_commit(&c3).unwrap();
+        m3.apply_commit(&c3).unwrap();
+
+        // Case A: Another subtree (leaf 2) adds member 4 into blank slot 1.
+        let b4 = KeyPackageBundle::generate(project, ids[4], &signers[4], 1004).unwrap();
+        let (c4, w4) = m2
+            .commit(
+                vec![Proposal::Add {
+                    key_package: b4.package.clone(),
+                }],
+                &signers[2],
+                1004,
+            )
+            .unwrap();
+        m0.apply_commit(&c4).unwrap();
+        m3.apply_commit(&c4).unwrap();
+        let mut m4 = MlsGroup::from_welcome(&w4[0], &b4, &public_hex(&signers[2])).unwrap();
+        assert_eq!(m4.my_leaf, 1);
+        assert_eq!(m4.epoch_root().as_bytes(), m2.epoch_root().as_bytes());
+
+        // Commit from another subtree (leaf 3): new member in blank slot 1 MUST decrypt & match!
+        let (c5, _) = m3.commit(vec![], &signers[3], 1005).unwrap();
+        m0.apply_commit(&c5).unwrap();
+        m2.apply_commit(&c5).unwrap();
+        m4.apply_commit(&c5).unwrap();
+        assert_eq!(m4.epoch_root().as_bytes(), m3.epoch_root().as_bytes());
+        assert_eq!(m0.epoch_root().as_bytes(), m3.epoch_root().as_bytes());
+
+        // Case B: Remove leaf 1 again, let sibling leaf 0 populate parent 1 AND add member 5 into
+        // blank slot 1 itself, then leaf 2 commits -> member 5 MUST still decrypt & match!
+        let (c6, _) = m0
+            .commit(vec![Proposal::Remove { leaf_index: 1 }], &signers[0], 1006)
+            .unwrap();
+        m2.apply_commit(&c6).unwrap();
+        m3.apply_commit(&c6).unwrap();
+        let b5 = KeyPackageBundle::generate(project, ids[5], &signers[5], 1007).unwrap();
+        let (c7, w7) = m0
+            .commit(
+                vec![Proposal::Add {
+                    key_package: b5.package.clone(),
+                }],
+                &signers[0],
+                1007,
+            )
+            .unwrap();
+        m2.apply_commit(&c7).unwrap();
+        m3.apply_commit(&c7).unwrap();
+        let mut m5 = MlsGroup::from_welcome(&w7[0], &b5, &public_hex(&signers[0])).unwrap();
+        assert_eq!(m5.my_leaf, 1);
+
+        let (c8, _) = m2.commit(vec![], &signers[2], 1008).unwrap();
+        m0.apply_commit(&c8).unwrap();
+        m3.apply_commit(&c8).unwrap();
+        m5.apply_commit(&c8).unwrap();
+        assert_eq!(m5.epoch_root().as_bytes(), m2.epoch_root().as_bytes());
+    }
+
+    #[test]
+    fn forged_proposal_update_is_rejected_with_authentication_error() {
+        let project = Uuid::from_u128(0x9600);
+        let group_id = Uuid::from_u128(0x9601);
+        let s0 = signer(10);
+        let s1 = signer(11);
+        let s2 = signer(12);
+        let id0 = Uuid::from_u128(6000);
+        let id1 = Uuid::from_u128(6001);
+        let id2 = Uuid::from_u128(6002);
+
+        let mut m0 = MlsGroup::create(project, group_id, id0, &s0).unwrap();
+        let b1 = KeyPackageBundle::generate(project, id1, &s1, 1000).unwrap();
+        let b2 = KeyPackageBundle::generate(project, id2, &s2, 1000).unwrap();
+        let (_, w) = m0
+            .commit(
+                vec![
+                    Proposal::Add {
+                        key_package: b1.package.clone(),
+                    },
+                    Proposal::Add {
+                        key_package: b2.package.clone(),
+                    },
+                ],
+                &s0,
+                1001,
+            )
+            .unwrap();
+        let mut m1 = MlsGroup::from_welcome(&w[0], &b1, &public_hex(&s0)).unwrap();
+        let _m2 = MlsGroup::from_welcome(&w[1], &b2, &public_hex(&s0)).unwrap();
+
+        // Member 1 tries to hijack member 2's leaf (leaf_index = 2) by signing Proposal::Update with s1!
+        let attacker_key = DeviceKey::generate().unwrap();
+        let forged = Proposal::signed_update(
+            project,
+            group_id,
+            m1.epoch,
+            2,
+            attacker_key.public_hex(),
+            &s1,
+        )
+        .unwrap();
+        assert_eq!(
+            m1.commit(vec![forged], &s1, 1002).unwrap_err(),
+            Error::Authentication
+        );
+
+        // Legitimately signed Proposal::Update by leaf 2's own Ed25519 key succeeds!
+        let fresh_m2_key = DeviceKey::generate().unwrap();
+        let valid_update = Proposal::signed_update(
+            project,
+            group_id,
+            m1.epoch,
+            2,
+            fresh_m2_key.public_hex(),
+            &s2,
+        )
+        .unwrap();
+        let (c_ok, _) = m1.commit(vec![valid_update], &s1, 1003).unwrap();
+        m0.apply_commit(&c_ok).unwrap();
+        assert_eq!(m0.epoch_root().as_bytes(), m1.epoch_root().as_bytes());
+    }
+
+    #[test]
+    fn proposal_validation_bounds_duplicates_welcome_checks_and_snapshot_round_trip() {
+        let project = Uuid::from_u128(0x9700);
+        let other_project = Uuid::from_u128(0x9799);
+        let group_id = Uuid::from_u128(0x9701);
+        let s0 = signer(20);
+        let s1 = signer(21);
+        let id0 = Uuid::from_u128(7000);
+        let id1 = Uuid::from_u128(7001);
+
+        let mut m0 = MlsGroup::create(project, group_id, id0, &s0).unwrap();
+
+        // Cross-project KeyPackage rejected.
+        let wrong_proj = KeyPackageBundle::generate(other_project, id1, &s1, 1000).unwrap();
+        assert_eq!(
+            m0.commit(
+                vec![Proposal::Add {
+                    key_package: wrong_proj.package.clone()
+                }],
+                &s0,
+                1001
+            )
+            .unwrap_err(),
+            Error::Refused("key package belongs to another project")
+        );
+
+        // Duplicate identity / signing key rejected.
+        let dup_self = KeyPackageBundle::generate(project, id0, &s0, 1000).unwrap();
+        assert_eq!(
+            m0.commit(
+                vec![Proposal::Add {
+                    key_package: dup_self.package.clone()
+                }],
+                &s0,
+                1001
+            )
+            .unwrap_err(),
+            Error::Refused("duplicate member or key in mls group")
+        );
+
+        // Overflow / out-of-bounds leaf_index rejected cleanly without panic.
+        assert_eq!(
+            m0.commit(
+                vec![Proposal::Remove {
+                    leaf_index: usize::MAX
+                }],
+                &s0,
+                1001
+            )
+            .unwrap_err(),
+            Error::Refused("cannot remove missing member")
+        );
+
+        // Snapshot export / import round-trip preserves full committer state across epochs.
+        let b1 = KeyPackageBundle::generate(project, id1, &s1, 1000).unwrap();
+        let (c1, w1) = m0
+            .commit(
+                vec![Proposal::Add {
+                    key_package: b1.package.clone(),
+                }],
+                &s0,
+                1002,
+            )
+            .unwrap();
+        c1.verify().unwrap();
+        let mut m1 = MlsGroup::from_welcome(&w1[0], &b1, &public_hex(&s0)).unwrap();
+
+        // Corrupt WelcomeSecrets with mismatched signing_key -> from_welcome fails closed.
+        let bad_secrets = WelcomeSecrets {
+            leaf_index: 1,
+            joiner_secret: hex(&[0x11; 32]),
+            transcript_hash: hex(&[0x22; 32]),
+            last_commit_hash: hex(&[0x33; 32]),
+            n_leaves: 2,
+            tree: vec![
+                m0.tree[0].clone(),
+                m0.tree[1].clone(),
+                Some(TreeNode::Leaf(LeafNode {
+                    identity: id1,
+                    signing_key: public_hex(&s0), // wrong signing key!
+                    encryption_key: b1.package.leaf_key.clone(),
+                })),
+            ],
+            confirmation_tag: hex(&[0x44; 32]),
+        };
+        let bad_plain = serde_json::to_vec(&bad_secrets).unwrap();
+        let w_aad = welcome_aad(project, group_id, 1, &b1.package.init_key);
+        let bad_ct = hpke_seal(
+            &unhex::<32>(&b1.package.init_key, "init").unwrap(),
+            WELCOME_HPKE_INFO,
+            &w_aad,
+            &bad_plain,
+            None,
+        )
+        .unwrap();
+        let mut forged_welcome = MlsWelcome {
+            version: MLS_VERSION,
+            cipher_suite: MLS_CIPHERSUITE.into(),
+            project,
+            group_id,
+            epoch: 1,
+            recipient_identity: id1,
+            recipient_key: b1.package.init_key.clone(),
+            sender_key: public_hex(&s0),
+            encrypted_group_info: STANDARD.encode(bad_ct),
+            signature: String::new(),
+        };
+        let wmsg = [
+            WELCOME_SIG_DOMAIN,
+            &forged_welcome.unsigned_payload().unwrap(),
+        ]
+        .concat();
+        forged_welcome.signature = sign(&s0, &wmsg);
+        assert!(MlsGroup::from_welcome(&forged_welcome, &b1, &public_hex(&s0)).is_err());
+
+        // Persist and reload m0 via MlsGroupSnapshot -> m0 keeps committing without self-lockout!
+        let snap = m0.export_snapshot().unwrap();
+        let snap_json = serde_json::to_vec(&snap).unwrap();
+        let restored_snap: MlsGroupSnapshot = serde_json::from_slice(&snap_json).unwrap();
+        let mut m0_reloaded = MlsGroup::from_snapshot(&restored_snap).unwrap();
+        assert_eq!(m0_reloaded.epoch, m0.epoch);
+        assert_eq!(
+            m0_reloaded.epoch_root().as_bytes(),
+            m0.epoch_root().as_bytes()
+        );
+
+        let (c2, _) = m0_reloaded.commit(vec![], &s0, 1003).unwrap();
+        m1.apply_commit(&c2).unwrap();
+        assert_eq!(
+            m0_reloaded.epoch_root().as_bytes(),
+            m1.epoch_root().as_bytes()
+        );
     }
 }

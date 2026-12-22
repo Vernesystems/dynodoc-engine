@@ -181,6 +181,14 @@ async fn upload(
             }
             let header = engine_core::e2ee::seal::validate(address, bytes)
                 .map_err(|_| bad("Invalid encrypted change object"))?;
+            if header.kind != engine_core::e2ee::seal::Kind::Delta {
+                return Err(ApiError::Coded {
+                    status: axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+                    code: "mode_mismatch",
+                    reason: "Original files stay on your computer only in this private project; only encrypted change objects are accepted.".into(),
+                    details: json!({"retention_mode": retention}),
+                });
+            }
             if !allow_compression && header.is_deflated() {
                 return Err(ApiError::Coded {
                     status: axum::http::StatusCode::UNPROCESSABLE_ENTITY,

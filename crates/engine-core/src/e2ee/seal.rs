@@ -29,8 +29,11 @@ pub const MAX_REFS: usize = 4096;
 pub const AAD_LABEL: &[u8] = b"dynodoc.seal.v1";
 pub const KEY_BLOCK_INFO: &[u8] = b"dynodoc.seal.v1/aead+nonce+commit\0";
 pub const ADDRESS_DOMAIN: &[u8] = b"dynodoc.sealed-object\0v1\0";
-/// Padding buckets of design 8.6; a larger frame is not padded (it is already a chunk).
-pub const BUCKETS: [usize; 10] = [128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536];
+/// Padding buckets of design 8.6 (extended up to 1 MiB so compressed payloads > 64 KiB
+/// do not leak exact byte length).
+pub const BUCKETS: [usize; 14] = [
+    128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576,
+];
 /// Flag bit 0: payload inside the framed plaintext is raw-DEFLATE compressed (`miniz_oxide`)
 /// BEFORE power-of-two bucket padding and AES-256-GCM encryption.
 pub const FLAG_DEFLATE: u8 = 0x01;
@@ -188,6 +191,9 @@ impl Header {
         if flags & !KNOWN_FLAGS != 0 {
             return Err(Error::Unsupported("sealed object flags"));
         }
+        if (flags & FLAG_ZSTD_DELTA != 0) != (kind == Kind::Delta) {
+            return Err(Error::Malformed("sealed object flags"));
+        }
         let epoch = u32::from_be_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
         if epoch == 0 {
             return Err(Error::Malformed("epoch"));
@@ -238,7 +244,7 @@ impl Header {
 }
 
 fn padded_len_ok(len: usize) -> bool {
-    BUCKETS.contains(&len) || len > *BUCKETS.last().unwrap_or(&65536)
+    BUCKETS.contains(&len) || len > *BUCKETS.last().unwrap_or(&1_048_576)
 }
 
 #[cfg(feature = "local")]
@@ -280,7 +286,13 @@ pub fn references(expected: &Address, bytes: &[u8]) -> Result<Vec<Address>, Erro
 
 /// The associated data of design 8.3 (175 bytes for a 26-character node id).
 pub fn aad(ctx: &Context<'_>, refs: &[[u8; 32]]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(160 + ctx.node.len());
+    aad_with_flags(ctx, refs, 0)
+}
+
+/// Associated data binding non-zero `flags` into AEAD/commitment authentication while
+/// preserving v1 zero-flag byte parity.
+pub fn aad_with_flags(ctx: &Context<'_>, refs: &[[u8; 32]], flags: u8) -> Vec<u8> {
+    let mut out = Vec::with_capacity(160 + ctx.node.len() + usize::from(flags != 0) * 9);
     lp(&mut out, AAD_LABEL);
     lp(&mut out, ctx.project.as_bytes());
     lp(&mut out, ctx.document.unwrap_or(Uuid::nil()).as_bytes());
@@ -291,6 +303,9 @@ pub fn aad(ctx: &Context<'_>, refs: &[[u8; 32]]) -> Vec<u8> {
     lp(&mut out, &[SUITE]);
     let concatenated: Vec<u8> = refs.concat();
     lp(&mut out, &sha256(&[&concatenated]));
+    if flags != 0 {
+        lp(&mut out, &[flags]);
+    }
     out
 }
 
@@ -452,7 +467,7 @@ pub fn seal_with_options_and_salt(
     plaintext.extend_from_slice(&(payload.len() as u32).to_be_bytes());
     plaintext.extend_from_slice(&payload);
     plaintext.resize(padded_len(framed), 0);
-    let aad = aad(ctx, &raw);
+    let aad = aad_with_flags(ctx, &raw, flags);
     let block = key_block(key, &salt)?;
     let mut out = Vec::with_capacity(HEADER_LEN + 32 * raw.len() + plaintext.len() + TAG_LEN);
     out.extend_from_slice(MAGIC);
@@ -507,7 +522,7 @@ pub fn open(
     if header.epoch != ctx.epoch {
         return Err(Error::Refused("object epoch differs from its position"));
     }
-    let aad = aad(ctx, &header.refs);
+    let aad = aad_with_flags(ctx, &header.refs, header.flags);
     let block = key_block(key, &header.salt)?;
     if !bool::from(commitment(&block.commit_key, &aad).ct_eq(&header.key_commitment)) {
         return Err(Error::Commitment);
@@ -662,16 +677,12 @@ mod compression_tests {
         plaintext.extend_from_slice(&deflated);
         plaintext.resize(padded_len(framed), 0);
 
-        let aad_bytes = aad(&ctx, &[]);
+        let flags = FLAG_DEFLATE | FLAG_ZSTD_DELTA;
+        let aad_bytes = aad_with_flags(&ctx, &[], flags);
         let block = key_block(&doc, &salt).unwrap();
         let mut out = Vec::new();
         out.extend_from_slice(MAGIC);
-        out.extend_from_slice(&[
-            FORMAT_VERSION,
-            SUITE,
-            Kind::Delta as u8,
-            FLAG_DEFLATE | FLAG_ZSTD_DELTA,
-        ]);
+        out.extend_from_slice(&[FORMAT_VERSION, SUITE, Kind::Delta as u8, flags]);
         out.extend_from_slice(&ctx.epoch.to_be_bytes());
         out.extend_from_slice(&key_id);
         out.extend_from_slice(&salt);
@@ -690,5 +701,121 @@ mod compression_tests {
 
         let err = open(&doc, key_id, &cid, &ctx, &out).unwrap_err();
         assert_eq!(err, Error::Limit("decompressed sealed object bytes"));
+    }
+
+    #[test]
+    fn flags_are_bound_in_aad_delta_flag_matches_kind_and_large_buckets_pad_above_64k() {
+        let root = keys::Key::from_bytes([0x55; 32]);
+        let doc = keys::doc_key(&root, Uuid::from_u128(1), Uuid::from_u128(2)).unwrap();
+        let cid = keys::cid_key(&root).unwrap();
+        let key_id = keys::key_id(1, &root);
+
+        // 1. Flipping FLAG_DEFLATE in header fails commitment/AAD authentication.
+        let ctx_comment = test_ctx(Kind::Comment);
+        let payload = json!({"text": "flag binding check ".repeat(30)});
+        let mut sealed = seal_with_options(
+            &doc,
+            key_id,
+            &cid,
+            &ctx_comment,
+            &[],
+            &payload,
+            SealOptions::compressed(),
+        )
+        .unwrap();
+        assert_eq!(sealed[11], FLAG_DEFLATE);
+        sealed[11] = 0;
+        assert_eq!(
+            open(&doc, key_id, &cid, &ctx_comment, &sealed).unwrap_err(),
+            Error::Commitment
+        );
+
+        // 2. FLAG_ZSTD_DELTA must strictly match Kind::Delta in Header::parse.
+        let mut bad_non_delta = seal_with_options(
+            &doc,
+            key_id,
+            &cid,
+            &ctx_comment,
+            &[],
+            &payload,
+            SealOptions::uncompressed(),
+        )
+        .unwrap();
+        bad_non_delta[11] = FLAG_ZSTD_DELTA;
+        assert_eq!(
+            Header::parse(&bad_non_delta).unwrap_err(),
+            Error::Malformed("sealed object flags")
+        );
+
+        let ctx_delta = test_ctx(Kind::Delta);
+        let mut bad_delta = seal_with_options(
+            &doc,
+            key_id,
+            &cid,
+            &ctx_delta,
+            &[],
+            &payload,
+            SealOptions::uncompressed(),
+        )
+        .unwrap();
+        assert_eq!(bad_delta[11], FLAG_ZSTD_DELTA);
+        bad_delta[11] = 0;
+        assert_eq!(
+            Header::parse(&bad_delta).unwrap_err(),
+            Error::Malformed("sealed object flags")
+        );
+
+        // 3. Payloads > 64 KiB are padded to 131072 / 262144 / 524288 buckets instead of leaking exact size.
+        let big = json!({"data": "x".repeat(70_000)});
+        let sealed_big = seal_with_options(
+            &doc,
+            key_id,
+            &cid,
+            &ctx_delta,
+            &[],
+            &big,
+            SealOptions::uncompressed(),
+        )
+        .unwrap();
+        let (_, body_at) = Header::parse(&sealed_big).unwrap();
+        let ct_len = sealed_big.len() - body_at - TAG_LEN;
+        assert_eq!(ct_len, 131_072);
+        assert_eq!(
+            open(&doc, key_id, &cid, &ctx_delta, &sealed_big).unwrap(),
+            big
+        );
+
+        // 4. Rust <-> TypeScript parity vector with non-zero flags (FLAG_DEFLATE | FLAG_ZSTD_DELTA) bound in AAD.
+        let root_parity = keys::Key::from_bytes([0x42; 32]);
+        let doc_parity =
+            keys::doc_key(&root_parity, Uuid::from_u128(1), Uuid::from_u128(2)).unwrap();
+        let cid_parity = keys::cid_key(&root_parity).unwrap();
+        let key_id_parity = keys::key_id(1, &root_parity);
+        let parity_hex = concat!(
+            "44594e4f5345414c01010a0300000001d243b13951c0c9ab",
+            "1111111111111111111111111111111111111111111111111111111111111111",
+            "67e616c664e5810119b9897449da62500000",
+            "4314c347c8457b7d9d80a1d3527dda79228e2f67606bb6eff8f44000f78f29e5",
+            "82ffe2f5969bbd655b5cb74e5a983f1a9b6aef3d1a749b56d8a757c75da04bfa",
+            "fd74b8ec0489f142cece8131c2fe124dafec860ea211da8694ac144b65db5b6f",
+            "cd1e1df63ada4c41167ac1b60e027320f13427c9dbb11cd44746ea0757498743",
+            "8906fafb0af55cc799593798ed13a01c"
+        );
+        let parity_bytes = hex::decode(parity_hex).unwrap();
+        assert_eq!(
+            address(&parity_bytes).unwrap().as_str(),
+            "51ec1fd943a9d1788639197a01f713e857bfdc04b40a608306a8ec8af3b08a7c"
+        );
+        assert_eq!(
+            open(
+                &doc_parity,
+                key_id_parity,
+                &cid_parity,
+                &ctx_delta,
+                &parity_bytes
+            )
+            .unwrap(),
+            json!({"ops": [], "version": 1})
+        );
     }
 }

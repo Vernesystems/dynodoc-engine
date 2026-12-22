@@ -47,6 +47,7 @@ create trigger project_mls_key_package_no_truncate before truncate on project_ml
 -- 2. Strictly monotonic, hash-chained MLS Commits (append-only).
 create table project_mls_commit (
     project_id       uuid        not null references project_settings (space_id),
+    group_id         uuid        not null,
     epoch            bigint      not null check (epoch >= 1),
     commit_hash      text        not null check (commit_hash ~ '^[0-9a-f]{64}$'),
     prev_commit_hash text        check (prev_commit_hash ~ '^[0-9a-f]{64}$'),
@@ -63,9 +64,10 @@ language plpgsql set search_path = pg_catalog, public as $$
 declare
     last_epoch bigint;
     last_hash  text;
+    last_group uuid;
 begin
-    select epoch, commit_hash
-      into last_epoch, last_hash
+    select epoch, commit_hash, group_id
+      into last_epoch, last_hash, last_group
       from public.project_mls_commit
      where project_id = new.project_id
      order by epoch desc
@@ -76,7 +78,9 @@ begin
                 using errcode = '23514', constraint = 'mls_epoch_sequence';
         end if;
     else
-        if new.epoch <> last_epoch + 1 or new.prev_commit_hash is distinct from last_hash then
+        if new.epoch <> last_epoch + 1
+           or new.prev_commit_hash is distinct from last_hash
+           or new.group_id is distinct from last_group then
             raise exception 'group key updates must advance strictly in order'
                 using errcode = '23514', constraint = 'mls_epoch_sequence';
         end if;

@@ -90,6 +90,14 @@ pub fn manifest_root(
     Ok(layer[0])
 }
 
+fn deserialize_some<'de, T, D>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Deserialize::deserialize(deserializer).map(Some)
+}
+
 /// Minimal semantic delta operation addressed by stable ULID `NodeId`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
@@ -101,13 +109,21 @@ pub enum DeltaOp {
     /// Patch only changed attributes and JSON field entries of an existing ULID node.
     NodePatch {
         node_id: NodeId,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "deserialize_some"
+        )]
         parent_id: Option<Option<NodeId>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         node_type: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pos: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "deserialize_some"
+        )]
         var_name: Option<Option<String>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         deleted: Option<bool>,
@@ -560,6 +576,46 @@ mod tests {
             apply(&key, &base, &tampered).unwrap_err(),
             Error::Refused("delta post_manifest_root mismatch")
         );
+    }
+
+    #[test]
+    fn node_patch_clearing_parent_id_and_var_name_round_trips_through_json() {
+        let key = [0x99; 32];
+        let mut base = DocumentState::default();
+        let mut child = node(
+            "01J00000000000000000000001",
+            Some("01J00000000000000000000000"),
+            "a1",
+            "Bound clause",
+        );
+        child.var_name = Some("clause_alpha".into());
+        base.nodes.insert(
+            NodeId("01J00000000000000000000000".into()),
+            node("01J00000000000000000000000", None, "a0", "Root"),
+        );
+        base.nodes.insert(child.id.clone(), child);
+
+        let mut next = base.clone();
+        let edited = next
+            .nodes
+            .get_mut(&NodeId("01J00000000000000000000001".into()))
+            .unwrap();
+        edited.parent_id = None;
+        edited.var_name = None;
+
+        let delta = diff(&key, &base, &next).unwrap();
+        let json_str = serde_json::to_string(&delta).unwrap();
+        assert!(json_str.contains(r#""parent_id":null"#), "{json_str}");
+        assert!(json_str.contains(r#""var_name":null"#), "{json_str}");
+
+        let deserialized: DocumentDelta = serde_json::from_str(&json_str).unwrap();
+        assert_eq!(deserialized, delta);
+
+        let applied = apply(&key, &base, &deserialized).unwrap();
+        assert_eq!(applied, next);
+        let applied_node = &applied.nodes[&NodeId("01J00000000000000000000001".into())];
+        assert_eq!(applied_node.parent_id, None);
+        assert_eq!(applied_node.var_name, None);
     }
 
     #[cfg(feature = "local")]
