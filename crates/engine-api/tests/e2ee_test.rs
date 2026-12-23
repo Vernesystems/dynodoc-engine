@@ -611,6 +611,7 @@ async fn an_encrypted_project_keeps_content_and_keys_off_the_service(pool: PgPoo
                 project_resolutions: Vec::new(),
                 relocations: Vec::new(),
                 sealed: sealed.map(Box::new),
+                zk_delta: None,
             },
             &alice.sign,
         )
@@ -800,6 +801,7 @@ async fn an_encrypted_project_keeps_content_and_keys_off_the_service(pool: PgPoo
                     json!({doc.to_string(): "ZEUS-CANARY-Board minutes.docx"}),
                 ),
             })),
+            zk_delta: None,
         },
         &alice.sign,
     )

@@ -392,6 +392,7 @@ async fn open_call(
     let model = short(&body, "model", 120, false)?;
     let mut tx = ctx.state.pool.begin().await.map_err(ApiError::from)?;
     verify(&mut tx, ctx).await?;
+    crate::e2ee::refuse_sealed_project(&mut tx, ctx.project, "agent_reads").await?;
     let (capture, _) = capture_policy(&mut tx, ctx.project)
         .await
         .map_err(ApiError::from)?;
@@ -484,6 +485,7 @@ async fn turn_call(
     };
     let mut tx = ctx.state.pool.begin().await.map_err(ApiError::from)?;
     verify(&mut tx, ctx).await?;
+    crate::e2ee::refuse_sealed_project(&mut tx, ctx.project, "agent_reads").await?;
     let agent = identity::resolve(&mut tx, ctx.identity, ctx.key)
         .await
         .map_err(ApiError::from)?
@@ -642,6 +644,7 @@ pub(super) async fn verify_session(
     if identity::is_agent(&mut db, auth.identity_id).await? {
         return Err(ApiError::Forbidden);
     }
+    crate::e2ee::refuse_sealed_project(&mut db, project, "agent_reads").await?;
     let row: Option<SessionRow> = sqlx::query_as(
         "select product,model,started_at,turns,head from agent_session where id=$1 and project_id=$2",
     )

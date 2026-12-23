@@ -240,6 +240,7 @@ async fn two_file_release_recovery_after_later_main_and_file_edits(pool: PgPool)
     let commit1 = SignedCommit::sign(
         Commit {
             sealed: None,
+            zk_delta: None,
             version: 1,
             project,
             parents: Vec::new(),
@@ -349,6 +350,7 @@ async fn two_file_release_recovery_after_later_main_and_file_edits(pool: PgPool)
     let commit2 = SignedCommit::sign(
         Commit {
             sealed: None,
+            zk_delta: None,
             version: 1,
             project,
             parents: vec![commit1_addr.clone()],
@@ -527,6 +529,7 @@ async fn duplicate_and_concurrent_naming_rules(pool: PgPool) {
     let commit1 = SignedCommit::sign(
         Commit {
             sealed: None,
+            zk_delta: None,
             version: 1,
             project,
             parents: Vec::new(),
@@ -630,6 +633,7 @@ async fn duplicate_and_concurrent_naming_rules(pool: PgPool) {
     let commit2 = SignedCommit::sign(
         Commit {
             sealed: None,
+            zk_delta: None,
             version: 1,
             project,
             parents: vec![commit1_addr.clone()],
@@ -773,6 +777,7 @@ async fn review_bypass_and_merge_authority_enforced(pool: PgPool) {
     let main_commit = SignedCommit::sign(
         Commit {
             sealed: None,
+            zk_delta: None,
             version: 1,
             project,
             parents: Vec::new(),
@@ -829,6 +834,7 @@ async fn review_bypass_and_merge_authority_enforced(pool: PgPool) {
     let feature_commit = SignedCommit::sign(
         Commit {
             sealed: None,
+            zk_delta: None,
             version: 1,
             project,
             parents: vec![main_commit_addr.clone()],
@@ -970,6 +976,7 @@ async fn quota_rollback_on_budget_exceeded(pool: PgPool) {
     let commit = SignedCommit::sign(
         Commit {
             sealed: None,
+            zk_delta: None,
             version: 1,
             project,
             parents: Vec::new(),

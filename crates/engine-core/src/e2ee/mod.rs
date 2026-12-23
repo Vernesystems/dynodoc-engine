@@ -22,6 +22,7 @@
 //! sealed commit fields. Browsers do the cryptography with Web Crypto around them (decision 041).
 
 pub mod commit;
+pub mod delta;
 #[cfg(feature = "local")]
 pub mod escrow;
 pub mod features;
@@ -29,11 +30,13 @@ pub mod features;
 pub mod grant;
 #[cfg(feature = "local")]
 pub mod keys;
+pub mod mls;
 pub mod records;
 #[cfg(feature = "local")]
 pub mod recovery;
 #[cfg(feature = "local")]
 pub mod relay;
+pub mod review;
 pub mod seal;
 pub mod state;
 
@@ -91,12 +94,10 @@ pub(crate) fn unhex<const N: usize>(value: &str, what: &'static str) -> Result<[
     {
         return Err(Error::Malformed(what));
     }
-    let mut out = [0u8; N];
-    for (i, pair) in bytes.chunks_exact(2).enumerate() {
-        let digit = |b: u8| if b <= b'9' { b - b'0' } else { b - b'a' + 10 };
-        out[i] = digit(pair[0]) * 16 + digit(pair[1]);
-    }
-    Ok(out)
+    let digit = |b: u8| if b <= b'9' { b - b'0' } else { b - b'a' + 10 };
+    Ok(std::array::from_fn(|i| {
+        digit(bytes[i * 2]) * 16 + digit(bytes[i * 2 + 1])
+    }))
 }
 
 /// Canonical JSON (sorted keys, no spaces), the encoding of every signed record.
@@ -107,12 +108,9 @@ pub(crate) fn canonical<T: serde::Serialize>(value: &T) -> Result<Vec<u8>, Error
 
 #[cfg(feature = "local")]
 pub(crate) fn random<const N: usize>() -> Result<[u8; N], Error> {
-    use ring::rand::SecureRandom;
-    let mut out = [0u8; N];
-    ring::rand::SystemRandom::new()
-        .fill(&mut out)
-        .map_err(|_| Error::Random)?;
-    Ok(out)
+    ring::rand::generate(&ring::rand::SystemRandom::new())
+        .map(ring::rand::Random::expose)
+        .map_err(|_| Error::Random)
 }
 
 /// Ed25519 verification of `message` under a lowercase-hex public key.

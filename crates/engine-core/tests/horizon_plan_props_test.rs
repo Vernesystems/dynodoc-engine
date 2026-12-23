@@ -236,6 +236,7 @@ fn generate(seed: u64, shape: Shape) -> History {
         }
         let commit = Commit {
             sealed: None,
+            zk_delta: None,
             version: versions[i],
             project,
             parents: parents[i]
@@ -939,6 +940,7 @@ fn project() -> Uuid {
 fn plain(parents: &[&Address], tag: i64) -> (Address, Commit) {
     let commit = Commit {
         sealed: None,
+        zk_delta: None,
         version: 1,
         project: project(),
         parents: parents.iter().map(|a| (*a).clone()).collect(),
@@ -1147,6 +1149,7 @@ fn a_merge_commit_without_a_unique_base_cannot_be_kept_and_is_refused() {
     let state = address(&[1]);
     let merge = Commit {
         sealed: None,
+        zk_delta: None,
         version: 3,
         parents: vec![d.0.clone(), e.0.clone()],
         files: BTreeMap::from([(

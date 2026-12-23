@@ -75,6 +75,9 @@ const MERGE_SIGNATURE_DOMAIN: &[u8] = b"dynodoc.project-commit-signature\0v3\0";
 // The same v4 domains as the engine-merge work (decision 035 records the coordination).
 const PROJECT_COMMIT_DOMAIN: &[u8] = b"dynodoc.project-commit\0v4\0";
 const PROJECT_SIGNATURE_DOMAIN: &[u8] = b"dynodoc.project-commit-signature\0v4\0";
+// Commit v5 domains for zero-knowledge delta-only commits (`zk_delta_only` mode).
+const ZK_DELTA_COMMIT_DOMAIN: &[u8] = b"dynodoc.project-commit\0v5\0";
+const ZK_DELTA_SIGNATURE_DOMAIN: &[u8] = b"dynodoc.project-commit-signature\0v5\0";
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -159,6 +162,11 @@ pub struct Commit {
     /// engine-merge work; this is the only E2EE field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sealed: Option<Box<crate::e2ee::commit::Sealed>>,
+    /// V5 commits of zero-knowledge delta-only projects (`zk_delta_only` mode): carries epoch,
+    /// membership-log head, sealed message/paths, and per-file keyed manifest roots +
+    /// `DYNOSEAL` `Kind::Delta` object addresses, with zero `DYNOTYP\0\x04` tree metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zk_delta: Option<Box<crate::e2ee::commit::ZkDelta>>,
 }
 
 pub(crate) fn hex(bytes: &[u8]) -> String {
@@ -254,15 +262,18 @@ impl Commit {
         let merged = !self.same_file_resolutions.is_empty();
         let (v4, v4_shape) = self.v4_records();
         let sealed = self.sealed.is_some();
+        let zk_delta = self.zk_delta.is_some();
         if !matches!(
-            (self.version, &self.recovery, merged, v4, sealed),
-            (1, None, false, false, false)
-                | (2, Some(_), false, false, false)
-                | (3, None, true, false, false)
+            (self.version, &self.recovery, merged, v4, sealed, zk_delta),
+            (1, None, false, false, false, false)
+                | (2, Some(_), false, false, false, false)
+                | (3, None, true, false, false, false)
                 // Decision 033's records, optionally sealed (decision 035).
-                | (4, None, false, true, _)
+                | (4, None, false, true, _, false)
                 // A sealed commit without them keeps decision 035's shapes.
-                | (4, _, _, false, true)
+                | (4, _, _, false, true, false)
+                // Commit v5: zero-knowledge delta-only commit.
+                | (5, None, false, false, false, true)
         ) || (self.recovery.is_some() && self.parents.len() != 1)
             || (self.version == 4 && merged && self.parents.len() != 2)
             || (self.version == 3 && self.parents.len() != 2)
@@ -296,6 +307,10 @@ impl Commit {
             sealed
                 .validate(self)
                 .map_err(|_| Error::Invalid("sealed commit fields"))?;
+        }
+        if let Some(zk) = &self.zk_delta {
+            zk.validate(self)
+                .map_err(|_| Error::Invalid("zk_delta commit fields"))?;
         }
         if self.same_file_resolutions.len() > convergence::MAX_REPORTED_FILES {
             return Err(Error::Limit("same-file resolutions"));
@@ -340,7 +355,8 @@ impl Commit {
             1 => COMMIT_DOMAIN,
             2 => RECOVERY_COMMIT_DOMAIN,
             3 => MERGE_COMMIT_DOMAIN,
-            _ => PROJECT_COMMIT_DOMAIN,
+            4 => PROJECT_COMMIT_DOMAIN,
+            _ => ZK_DELTA_COMMIT_DOMAIN,
         };
         let hash = crate::hashing::sha256(&[domain, &self.bytes()?]);
         Ok(Address::try_from(hex(&hash))?)
@@ -410,7 +426,8 @@ fn signature_domain(version: u8) -> &'static [u8] {
         1 => SIGNATURE_DOMAIN,
         2 => RECOVERY_SIGNATURE_DOMAIN,
         3 => MERGE_SIGNATURE_DOMAIN,
-        _ => PROJECT_SIGNATURE_DOMAIN,
+        4 => PROJECT_SIGNATURE_DOMAIN,
+        _ => ZK_DELTA_SIGNATURE_DOMAIN,
     }
 }
 
@@ -434,6 +451,7 @@ mod tests {
         SignedCommit::sign(
             Commit {
                 sealed: None,
+                zk_delta: None,
                 version: 1,
                 project,
                 parents,
@@ -742,5 +760,144 @@ mod tests {
 
     fn signed_v1_for_serialization() -> Commit {
         signed(uuid::Uuid::from_u128(1), vec![], BTreeMap::new(), "plain").commit
+    }
+
+    #[cfg(feature = "local")]
+    #[test]
+    fn commit_v5_zk_delta_binds_roots_delta_and_signature_without_changing_v1_to_v4() {
+        use crate::e2ee::{
+            commit::{self, ZkDelta, ZkFileEntry},
+            keys::{self, Key},
+            seal::{self, Context, Kind, SealOptions},
+        };
+        let project = uuid::Uuid::from_u128(0x55);
+        let doc = uuid::Uuid::from_u128(0x66);
+        let root = Key::from_bytes([0x99; 32]);
+        let key_id = keys::key_id(1, &root);
+        let meta_key = keys::meta_key(&root).unwrap();
+        let cid_key = keys::cid_key(&root).unwrap();
+        let doc_key = keys::doc_key(&root, project, doc).unwrap();
+        let signer = Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap();
+
+        let msg_bytes = seal::seal_with_options(
+            &meta_key,
+            key_id,
+            &cid_key,
+            &Context {
+                project,
+                document: None,
+                node: commit::MESSAGE_NODE,
+                kind: Kind::Meta,
+                epoch: 1,
+                revision: 0,
+            },
+            &[],
+            &serde_json::json!("Secret commit message"),
+            SealOptions::compressed(),
+        )
+        .unwrap();
+        let paths_bytes = seal::seal_with_options(
+            &meta_key,
+            key_id,
+            &cid_key,
+            &Context {
+                project,
+                document: None,
+                node: commit::PATHS_NODE,
+                kind: Kind::Meta,
+                epoch: 1,
+                revision: 0,
+            },
+            &[],
+            &serde_json::json!({ doc.to_string(): "M&A-Term-Sheet.docx" }),
+            SealOptions::compressed(),
+        )
+        .unwrap();
+        let delta_bytes = seal::seal_with_options(
+            &doc_key,
+            key_id,
+            &cid_key,
+            &Context {
+                project,
+                document: Some(doc),
+                node: "delta",
+                kind: Kind::Delta,
+                epoch: 1,
+                revision: 1,
+            },
+            &[],
+            &serde_json::json!({"version":1,"base_manifest_root":"aa".repeat(32),"post_manifest_root":"bb".repeat(32),"ops":[]}),
+            SealOptions::compressed(),
+        )
+        .unwrap();
+        let delta_addr = seal::address(&delta_bytes).unwrap();
+
+        let key = doc.to_string();
+        let commit = Commit {
+            version: 5,
+            project,
+            parents: vec![],
+            files: BTreeMap::from([(
+                key.clone(),
+                FileEntry {
+                    document: DocumentId(doc),
+                    state: delta_addr.clone(),
+                },
+            )]),
+            author_key: String::new(),
+            authored_at_ms: 1_791_000_000_000,
+            message: String::new(),
+            recovery: None,
+            same_file_resolutions: Vec::new(),
+            project_resolutions: Vec::new(),
+            relocations: Vec::new(),
+            merge_policy: None,
+            sealed: None,
+            zk_delta: Some(Box::new(ZkDelta {
+                epoch: 1,
+                membership_head: "11".repeat(32),
+                message: commit::encode(&msg_bytes),
+                paths: commit::encode(&paths_bytes),
+                files: BTreeMap::from([(
+                    key,
+                    ZkFileEntry {
+                        document: DocumentId(doc),
+                        base_manifest_root: "aa".repeat(32),
+                        post_manifest_root: "bb".repeat(32),
+                        delta_object: delta_addr.clone(),
+                    },
+                )]),
+            })),
+        };
+        let signed = SignedCommit::sign(commit, &signer).unwrap();
+        let addr = signed.verify().unwrap();
+        assert_eq!(addr, signed.commit.address().unwrap());
+        assert!(signed
+            .commit
+            .signing_message()
+            .unwrap()
+            .starts_with(ZK_DELTA_SIGNATURE_DOMAIN));
+
+        // Tampering with base_manifest_root or post_manifest_root invalidates signature.
+        let mut tampered = signed.clone();
+        tampered
+            .commit
+            .zk_delta
+            .as_mut()
+            .unwrap()
+            .files
+            .get_mut(&doc.to_string())
+            .unwrap()
+            .post_manifest_root = "cc".repeat(32);
+        assert!(tampered.verify().is_err());
+
+        // Non-empty plaintext message is refused.
+        let mut bad_msg = signed.commit.clone();
+        bad_msg.message = "plaintext leak".into();
+        assert!(bad_msg.validate().is_err());
+
+        // v1 serialization omits zk_delta completely.
+        let v1_text = serde_json::to_string(&signed_v1_for_serialization()).unwrap();
+        assert!(!v1_text.contains("zk_delta"));
     }
 }

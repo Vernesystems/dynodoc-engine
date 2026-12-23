@@ -1938,6 +1938,7 @@ async fn retention_report_pins_the_file_states_of_staged_commits(
     let stage = |files: Vec<(&str, DocumentId)>, scope: Vec<uuid::Uuid>| {
         let commit = Commit {
             sealed: None,
+            zk_delta: None,
             version: 1,
             project,
             parents: Vec::new(),

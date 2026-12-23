@@ -198,7 +198,7 @@ async fn publish(
             "A version 4 commit cannot be checked against a parent a history horizon released",
         ));
     }
-    let sealed = crate::e2ee::check_commit(&mut tx, id, &stored.signed.commit).await?;
+    let kind = crate::e2ee::check_commit(&mut tx, id, &stored.signed.commit).await?;
     // Traverse verified typed roots, never promote an account's upload inventory.
     let mut objects = PrivateStore {
         db: &mut tx,
@@ -210,20 +210,50 @@ async fn publish(
     };
     let mut reachable = Vec::new();
     for file in stored.signed.commit.files.values() {
-        if sealed {
-            engine_core::e2ee::state::traverse(&mut objects, file.document, &file.state, 1_000_000)
+        match kind {
+            crate::e2ee::CommitKind::ZkDeltaV5 {
+                epoch,
+                allow_compression,
+            } => {
+                let raw = objects
+                    .get(file.document, &file.state)
+                    .await
+                    .map_err(content_error)?;
+                let header = engine_core::e2ee::seal::validate(&file.state, &raw)
+                    .map_err(|_| bad("Invalid encrypted change object"))?;
+                if header.kind != engine_core::e2ee::seal::Kind::Delta || header.epoch > epoch {
+                    return Err(bad("Encrypted change object does not match this commit"));
+                }
+                if !allow_compression && header.is_deflated() {
+                    return Err(ApiError::Coded {
+                        status: axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+                        code: "compression_disabled",
+                        reason: "Compression is turned off for this private project.".into(),
+                        details: json!({"allow_compression": false}),
+                    });
+                }
+            }
+            crate::e2ee::CommitKind::SealedV4 => {
+                engine_core::e2ee::state::traverse(
+                    &mut objects,
+                    file.document,
+                    &file.state,
+                    1_000_000,
+                )
                 .await
                 .map_err(content_error)?;
-        } else {
-            typed::read_state(
-                &mut objects,
-                file.document,
-                &file.state,
-                READ_LIMIT,
-                Default::default(),
-            )
-            .await
-            .map_err(content_error)?;
+            }
+            crate::e2ee::CommitKind::Plaintext => {
+                typed::read_state(
+                    &mut objects,
+                    file.document,
+                    &file.state,
+                    READ_LIMIT,
+                    Default::default(),
+                )
+                .await
+                .map_err(content_error)?;
+            }
         }
         reachable.extend(
             std::mem::take(&mut objects.seen)
@@ -1490,9 +1520,67 @@ async fn latest_reviews(
     db: &mut PgConnection,
     project: Uuid,
     target: &Target,
-) -> Result<Vec<(Uuid, String, Option<String>)>, ApiError> {
-    Ok(sqlx::query_as("select distinct on (reviewer) reviewer,decision,resolution_set from project_history_review where project_id=$1 and branch=$2 and candidate=$3 and expected_generation=$4 and expected_commit is not distinct from $5 order by reviewer,id desc limit 257")
+) -> Result<Vec<(Uuid, String, Option<String>, Option<String>, Option<String>)>, ApiError> {
+    Ok(sqlx::query_as("select distinct on (reviewer) reviewer,decision,resolution_set,reviewer_key,signature from project_history_review where project_id=$1 and branch=$2 and candidate=$3 and expected_generation=$4 and expected_commit is not distinct from $5 order by reviewer,id desc limit 257")
         .bind(project).bind(&target.branch).bind(target.candidate.as_str()).bind(target.generation()).bind(target.previous()).fetch_all(db).await?)
+}
+
+/// Verify that `(reviewer_key, signature)` is a valid Ed25519 signature over the canonical
+/// review envelope from a non-revoked human member key in `project_e2ee_log` (hard-rejecting
+/// agent identities and agent device keys).
+#[allow(clippy::too_many_arguments)]
+async fn verify_human_review_signature(
+    db: &mut PgConnection,
+    project: Uuid,
+    reviewer: Uuid,
+    target: &Target,
+    decision: &str,
+    resolution_set: Option<String>,
+    reviewer_key: &str,
+    signature: &str,
+) -> Result<(), ApiError> {
+    // Hard-reject agent identities: approvals in private projects must come from a person.
+    if crate::agent::identity::is_agent(db, reviewer).await? {
+        return Err(ApiError::Forbidden);
+    }
+    // Verify the signing key belongs to this person, is not revoked, and is NOT an agent key.
+    let human_key_ok: bool = sqlx::query_scalar(
+        "select exists(select 1 from device_signing_key k \
+         where k.identity_id=$1 and k.public_key=$2 \
+           and not exists(select 1 from device_key_revocation r where r.key_id=k.id) \
+           and not exists(select 1 from device_key_class c where c.key_id=k.id and c.class='agent'))",
+    )
+    .bind(reviewer)
+    .bind(reviewer_key)
+    .fetch_one(&mut *db)
+    .await?;
+    if !human_key_ok {
+        return Err(ApiError::Forbidden);
+    }
+    // Check the key is an active, non-revoked member key in the project's signed membership log.
+    let log = crate::e2ee::replay(db, project).await?;
+    match log.signer(reviewer_key) {
+        Some((who, role)) if who == reviewer && role != "viewer" => {}
+        _ => return Err(ApiError::Forbidden),
+    }
+    let envelope = engine_core::e2ee::review::ReviewEnvelope {
+        version: engine_core::e2ee::review::REVIEW_VERSION,
+        project,
+        branch: target.branch.clone(),
+        candidate: target.candidate.clone(),
+        expected_generation: target.generation(),
+        expected_commit: target.expected.as_ref().map(|h| h.commit.clone()),
+        decision: decision.to_owned(),
+        resolution_set,
+        reviewer_key: reviewer_key.to_owned(),
+    };
+    let signed = engine_core::e2ee::review::SignedReview {
+        review: envelope,
+        signature: signature.to_owned(),
+    };
+    signed
+        .verify()
+        .map_err(|_| bad("This approval signature could not be verified."))
 }
 #[utoipa::path(operation_id="project_history_advance",post,path="/projects/{id}/history/refs",tag="project history",params(("id"=Uuid,Path)),request_body=Value,security(("paseto"=[]),("device_session"=["history:write"])),responses((status=200,description="Atomic fast-forward branch CAS; main enforces current project/file merge roles and approvals; no centralized document edits",body=Value),(status=409,description="Stale head, unavailable ancestry, non-fast-forward or unmet reviews")))]
 async fn advance(
@@ -1555,8 +1643,9 @@ async fn advance(
         // Automatic resolutions under an `auto-with-review` gate need at least one
         // approval that binds the resolution set the reviewer was shown.
         let binding = review_binding(&candidate.signed.commit);
+        let require_signed = crate::e2ee::sealed_project(&mut tx, id).await?;
         let mut approvals = 0;
-        for (reviewer, decision, bound) in latest {
+        for (reviewer, decision, bound, reviewer_key, signature) in latest {
             if reviewer == publisher
                 || !is_reviewer(&mut tx, id, &candidate.scope, reviewer).await?
             {
@@ -1570,6 +1659,19 @@ async fn advance(
             if binding.is_some() && bound != binding {
                 continue;
             }
+            if require_signed {
+                let (Some(rk), Some(sig)) = (reviewer_key.as_deref(), signature.as_deref()) else {
+                    continue;
+                };
+                if verify_human_review_signature(
+                    &mut tx, id, reviewer, &target, &decision, bound, rk, sig,
+                )
+                .await
+                .is_err()
+                {
+                    continue;
+                }
+            }
             approvals += 1;
         }
         if binding.is_some() && approvals == 0 {
@@ -1579,10 +1681,17 @@ async fn advance(
         }
         if approvals < policy.required_approvals {
             return Err(ApiError::Conflict {
-                reason: format!(
-                    "This candidate needs {} current independent approvals",
-                    policy.required_approvals
-                ),
+                reason: if require_signed {
+                    format!(
+                        "This change needs {} verified human approvals before it can be accepted.",
+                        policy.required_approvals
+                    )
+                } else {
+                    format!(
+                        "This candidate needs {} current independent approvals",
+                        policy.required_approvals
+                    )
+                },
             });
         }
     }
@@ -1731,6 +1840,15 @@ struct Review {
     /// hash the reviewer was shown. An approval must carry the candidate's.
     #[serde(default)]
     resolution_set: Option<String>,
+    /// Optional (required on private projects): reviewer's human device signing key (hex).
+    #[serde(default)]
+    reviewer_key: Option<String>,
+    /// Optional (required on private projects): Ed25519 signature over canonical review envelope.
+    #[serde(default)]
+    signature: Option<String>,
+    /// Optional base64-encoded encrypted review note (Kind::Comment or Kind::Meta).
+    #[serde(default)]
+    sealed_note: Option<String>,
 }
 #[utoipa::path(operation_id="project_history_review",post,path="/projects/{id}/history/reviews",tag="project history",params(("id"=Uuid,Path)),request_body=Value,security(("paseto"=[]),("device_session"=["history:review"])),responses((status=200,description="Append approve/request_changes for exact branch base generation and candidate; independent current reviewer required. A device token needs history:review (history:write does not suffice)",body=Value),(status=403,description="Not a current reviewer, the publisher, or the token/key lacks history:review"),(status=409,description="Base changed")))]
 async fn review(
@@ -1743,6 +1861,28 @@ async fn review(
     if !matches!(input.decision.as_str(), "approve" | "request_changes") {
         return Err(bad("Unknown review decision"));
     }
+    if input.reviewer_key.is_some() != input.signature.is_some() {
+        return Err(bad(
+            "Provide both your signing key and approval signature together.",
+        ));
+    }
+    let sealed_note = match &input.sealed_note {
+        None => None,
+        Some(b64) => {
+            let bytes = STANDARD
+                .decode(b64)
+                .map_err(|_| bad("Invalid encrypted review note encoding"))?;
+            let (hdr, _) = engine_core::e2ee::seal::Header::parse(&bytes)
+                .map_err(|_| bad("Invalid encrypted review note"))?;
+            if !matches!(
+                hdr.kind,
+                engine_core::e2ee::seal::Kind::Comment | engine_core::e2ee::seal::Kind::Meta
+            ) {
+                return Err(bad("Invalid encrypted review note type"));
+            }
+            Some((bytes, hdr))
+        }
+    };
     let mut tx = start(&state, &auth).await?;
     member(&mut tx, &auth, id).await?;
     let candidate = load(&mut tx, id, &input.target.candidate).await?;
@@ -1775,25 +1915,103 @@ async fn review(
             reason: "The approval must bind the candidate's resolution set; review the automatic resolutions again".into(),
         });
     }
-    let latest = latest_reviews(&mut tx, id, &input.target).await?;
-    if latest
-        .iter()
-        .any(|(who, decision, _)| *who == auth.identity_id && decision == &input.decision)
+    if let Some((_, hdr)) = &sealed_note {
+        let (enc_mode, _) = crate::e2ee::mode(&mut tx, id).await?;
+        if enc_mode == "none" {
+            return Err(ApiError::Coded {
+                status: axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+                code: "mode_mismatch",
+                reason: "Encrypted review notes are only available in private projects.".into(),
+                details: json!({"mode": enc_mode}),
+            });
+        }
+        let max_epoch = crate::e2ee::effective_epoch(&mut tx, id).await?;
+        if i64::from(hdr.epoch) > max_epoch {
+            return Err(bad(
+                "This review note uses an access key version that has not been opened yet.",
+            ));
+        }
+        let (_, allow_compression) = crate::e2ee::retention_policy(&mut tx, id).await?;
+        if !allow_compression && hdr.is_deflated() {
+            return Err(ApiError::Coded {
+                status: axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+                code: "compression_disabled",
+                reason: "Compression is turned off for this private project.".into(),
+                details: json!({"allow_compression": false}),
+            });
+        }
+    }
+    let require_signed = crate::e2ee::sealed_project(&mut tx, id).await?;
+    if require_signed {
+        let (Some(rk), Some(sig)) = (input.reviewer_key.as_deref(), input.signature.as_deref())
+        else {
+            return Err(ApiError::Coded {
+                status: axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+                code: "signed_review_required",
+                reason: "A verified human approval from your device is required in this private project.".into(),
+                details: json!({}),
+            });
+        };
+        verify_human_review_signature(
+            &mut tx,
+            id,
+            auth.identity_id,
+            &input.target,
+            &input.decision,
+            input.resolution_set.clone(),
+            rk,
+            sig,
+        )
+        .await?;
+    } else if let (Some(rk), Some(sig)) =
+        (input.reviewer_key.as_deref(), input.signature.as_deref())
     {
+        // Optional signed approval on standard projects: verify the signing key belongs
+        // to the caller (active, non-revoked) and verify the Ed25519 signature.
+        crate::devices::current_key(&mut tx, auth.identity_id, rk).await?;
+        let envelope = engine_core::e2ee::review::ReviewEnvelope {
+            version: engine_core::e2ee::review::REVIEW_VERSION,
+            project: id,
+            branch: input.target.branch.clone(),
+            candidate: input.target.candidate.clone(),
+            expected_generation: input.target.generation(),
+            expected_commit: input.target.expected.as_ref().map(|h| h.commit.clone()),
+            decision: input.decision.clone(),
+            resolution_set: input.resolution_set.clone(),
+            reviewer_key: rk.to_owned(),
+        };
+        engine_core::e2ee::review::SignedReview {
+            review: envelope,
+            signature: sig.to_owned(),
+        }
+        .verify()
+        .map_err(|_| bad("This approval signature could not be verified."))?;
+    }
+    let latest = latest_reviews(&mut tx, id, &input.target).await?;
+    if latest.iter().any(|(who, decision, _, _, existing_sig)| {
+        *who == auth.identity_id
+            && decision == &input.decision
+            && (existing_sig.is_some() || input.signature.is_none())
+    }) {
         tx.commit().await?;
         return Ok(Json(json!({"recorded":true,"unchanged":true})));
     }
-    if latest.len() >= 256 && !latest.iter().any(|(who, _, _)| *who == auth.identity_id) {
+    if latest.len() >= 256
+        && !latest
+            .iter()
+            .any(|(who, _, _, _, _)| *who == auth.identity_id)
+    {
         return Err(bad("At most 256 reviewers per candidate/base"));
     }
-    let review_id: i64=sqlx::query_scalar("insert into project_history_review(project_id,candidate,branch,expected_generation,expected_commit,reviewer,decision,resolution_set) values($1,$2,$3,$4,$5,$6,$7,$8) returning id")
-        .bind(id).bind(input.target.candidate.as_str()).bind(&input.target.branch).bind(input.target.generation()).bind(input.target.previous()).bind(auth.identity_id).bind(&input.decision).bind(&input.resolution_set).fetch_one(&mut *tx).await?;
+    let sealed_note_bytes = sealed_note.map(|(b, _)| b);
+    let review_id: i64=sqlx::query_scalar("insert into project_history_review(project_id,candidate,branch,expected_generation,expected_commit,reviewer,decision,resolution_set,reviewer_key,signature,sealed_note) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) returning id")
+        .bind(id).bind(input.target.candidate.as_str()).bind(&input.target.branch).bind(input.target.generation()).bind(input.target.previous()).bind(auth.identity_id).bind(&input.decision).bind(&input.resolution_set).bind(&input.reviewer_key).bind(&input.signature).bind(&sealed_note_bytes).fetch_one(&mut *tx).await?;
     audit(
         &mut tx,
         auth.identity_id,
         "project.history_reviewed",
         id,
-        json!({"review":review_id,"candidate":input.target.candidate,"decision":input.decision}),
+        json!({"review":review_id,"candidate":input.target.candidate,"decision":input.decision,"verified_signature":input.signature.is_some()}),
     )
     .await?;
     tx.commit().await?;
@@ -1818,7 +2036,7 @@ async fn reviews(
     member(&mut tx, &auth, id).await?;
     let candidate = load(&mut tx, id, &page.candidate).await?;
     authorize(&mut tx, &auth, id, &candidate.scope, false).await?;
-    let items:Vec<Value>=sqlx::query_scalar("select jsonb_build_object('id',id,'branch',branch,'expected_generation',expected_generation,'expected_commit',expected_commit,'reviewer',reviewer,'decision',decision,'resolution_set',resolution_set,'created_at',created_at) from project_history_review where project_id=$1 and candidate=$2 and id>$3 order by id limit $4")
+    let items:Vec<Value>=sqlx::query_scalar("select jsonb_build_object('id',id,'branch',branch,'expected_generation',expected_generation,'expected_commit',expected_commit,'reviewer',reviewer,'decision',decision,'resolution_set',resolution_set,'reviewer_key',reviewer_key,'signature',signature,'sealed_note',case when sealed_note is not null then replace(encode(sealed_note,'base64'),E'\\n','') end,'created_at',created_at) from project_history_review where project_id=$1 and candidate=$2 and id>$3 order by id limit $4")
         .bind(id).bind(page.candidate.as_str()).bind(page.after.unwrap_or(0)).bind(limit).fetch_all(&mut *tx).await?;
     tx.commit().await?;
     Ok(Json(

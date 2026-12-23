@@ -265,6 +265,7 @@ fn signed_commit(
     SignedCommit::sign(
         Commit {
             sealed: None,
+            zk_delta: None,
             version: 1,
             project,
             parents: vec![],

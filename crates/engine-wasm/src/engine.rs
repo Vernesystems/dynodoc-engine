@@ -361,3 +361,207 @@ pub fn verify_epochs(project: &str, entries: &str, records: &str) -> Result<Stri
         .map_err(engine)?;
     text(&hashes)
 }
+
+/// Keyless validation of one `DYNOSEAL` object (including `Kind::Delta` and `FLAG_DEFLATE` /
+/// `FLAG_ZSTD_DELTA`): verifies header bounds, flags, sorted refs and SHA-256 store address.
+pub fn validate_sealed_object(address: &str, bytes: &str) -> Result<String, Error> {
+    let address: Address = parse(&json!(address).to_string())?;
+    let raw = bytes_of(bytes)?;
+    let header = e2ee::seal::validate(&address, &raw).map_err(engine)?;
+    let refs: Vec<String> = header.refs.iter().map(|r| hashing::hex(r)).collect();
+    text(&json!({
+        "kind": header.kind.name(),
+        "flags": header.flags,
+        "deflated": header.is_deflated(),
+        "delta_encoded": header.is_delta_encoded(),
+        "epoch": header.epoch,
+        "key_id": hashing::hex(&header.key_id),
+        "refs": refs,
+    }))
+}
+
+/// Keyed Merkle root over a document state using `K_ledger_block` (64 lowercase hex chars).
+pub fn manifest_root_keyed(ledger_block_key: &str, state: &str) -> Result<String, Error> {
+    let key = unhex32(ledger_block_key)?;
+    let state: DocumentState = parse(state)?;
+    let root = e2ee::delta::manifest_root(&key, &state).map_err(engine)?;
+    Ok(hashing::hex(&root))
+}
+
+/// Compute a minimal semantic ULID `DocumentDelta` between `base` and `next` states.
+pub fn diff_zk_delta(ledger_block_key: &str, base: &str, next: &str) -> Result<String, Error> {
+    let key = unhex32(ledger_block_key)?;
+    let base: DocumentState = parse(base)?;
+    let next: DocumentState = parse(next)?;
+    let delta = e2ee::delta::diff(&key, &base, &next).map_err(engine)?;
+    text(&delta)
+}
+
+/// Deterministically apply a `DocumentDelta` onto a local `base` state, failing closed on
+/// `base_manifest_root` or `post_manifest_root` mismatch.
+pub fn apply_zk_delta(ledger_block_key: &str, base: &str, delta: &str) -> Result<String, Error> {
+    let key = unhex32(ledger_block_key)?;
+    let base: DocumentState = parse(base)?;
+    let delta: e2ee::delta::DocumentDelta = parse(delta)?;
+    let next = e2ee::delta::apply(&key, &base, &delta).map_err(engine)?;
+    text(&next)
+}
+
+/// Hardened event chain hash v2 binding `(document_id, commit_address, seq, epoch,
+/// content_hash, prev_chain_hash)`.
+pub fn chain_hash_v2(
+    document_id: &str,
+    commit_address: &str,
+    seq: i64,
+    epoch: u32,
+    content_hash: &str,
+    prev_chain_hash: &str,
+) -> Result<String, Error> {
+    let doc: uuid::Uuid = parse(&json!(document_id).to_string())?;
+    let content = unhex32(content_hash)?;
+    let prev = unhex32(prev_chain_hash)?;
+    Ok(hashing::hex(&hashing::chain_hash_v2(
+        &doc,
+        commit_address,
+        seq,
+        epoch,
+        &content,
+        &prev,
+    )))
+}
+
+/// Canonical domain-separated bytes (hex) a human reviewer signs with Ed25519 for a
+/// private-project approval or change request.
+pub fn review_signing_message(envelope: &str) -> Result<String, Error> {
+    let envelope: e2ee::review::ReviewEnvelope = parse(envelope)?;
+    Ok(hashing::hex(&envelope.signing_message().map_err(engine)?))
+}
+
+#[cfg(test)]
+mod zk_delta_wasm_tests {
+    use super::*;
+
+    fn synthetic_sealed_blob(kind: u8, flags: u8) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(e2ee::seal::MAGIC);
+        out.extend_from_slice(&[e2ee::seal::FORMAT_VERSION, e2ee::seal::SUITE, kind, flags]);
+        out.extend_from_slice(&1u32.to_be_bytes());
+        out.extend_from_slice(&[0x11; 8]); // key_id
+        out.extend_from_slice(&[0x22; 32]); // salt
+        out.extend_from_slice(&[0x33; 16]); // commitment
+        out.extend_from_slice(&0u16.to_be_bytes()); // 0 refs
+        out.extend_from_slice(&[0xaa; 128]); // bucketed ciphertext (128 B)
+        out.extend_from_slice(&[0xbb; 16]); // AEAD tag
+        out
+    }
+
+    #[test]
+    fn wasm_validates_kind_delta_flags_and_commit_v5_and_applies_zk_delta() {
+        let delta_blob = synthetic_sealed_blob(
+            e2ee::seal::Kind::Delta as u8,
+            e2ee::seal::FLAG_DEFLATE | e2ee::seal::FLAG_ZSTD_DELTA,
+        );
+        let delta_addr = e2ee::seal::address(&delta_blob).unwrap();
+        let meta_blob =
+            synthetic_sealed_blob(e2ee::seal::Kind::Meta as u8, e2ee::seal::FLAG_DEFLATE);
+
+        let inspected: Value = serde_json::from_str(
+            &validate_sealed_object(delta_addr.as_str(), &STANDARD.encode(&delta_blob)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(inspected["kind"], "delta");
+        assert_eq!(inspected["deflated"], true);
+        assert_eq!(inspected["delta_encoded"], true);
+
+        let key_hex = "42".repeat(32);
+        let base = json!({
+            "nodes": {
+                "01J00000000000000000000001": {
+                    "id": "01J00000000000000000000001",
+                    "parent_id": null,
+                    "type": "paragraph",
+                    "pos": "a0",
+                    "current_fields": {"label": "before"},
+                    "var_name": null,
+                    "deleted": false
+                }
+            },
+            "comments": [],
+            "suggestions": {},
+            "removed_choices": []
+        })
+        .to_string();
+        let next = json!({
+            "nodes": {
+                "01J00000000000000000000001": {
+                    "id": "01J00000000000000000000001",
+                    "parent_id": null,
+                    "type": "paragraph",
+                    "pos": "a0",
+                    "current_fields": {"label": "after"},
+                    "var_name": null,
+                    "deleted": false
+                }
+            },
+            "comments": [],
+            "suggestions": {},
+            "removed_choices": []
+        })
+        .to_string();
+
+        let base_root = manifest_root_keyed(&key_hex, &base).unwrap();
+        let post_root = manifest_root_keyed(&key_hex, &next).unwrap();
+        assert_ne!(base_root, post_root);
+
+        let delta = diff_zk_delta(&key_hex, &base, &next).unwrap();
+        let applied = apply_zk_delta(&key_hex, &base, &delta).unwrap();
+        assert_eq!(manifest_root_keyed(&key_hex, &applied).unwrap(), post_root);
+        assert!(apply_zk_delta(&key_hex, &next, &delta).is_err());
+
+        let doc_id = uuid::Uuid::from_u128(9).to_string();
+        let meta_b64 = e2ee::commit::encode(&meta_blob);
+        let commit_v5 = json!({
+            "version": 5,
+            "project": uuid::Uuid::from_u128(8).to_string(),
+            "parents": [],
+            "files": {
+                &doc_id: {"document": &doc_id, "state": delta_addr.as_str()}
+            },
+            "author_key": "11".repeat(32),
+            "authored_at_ms": 1791000000000i64,
+            "message": "",
+            "zk_delta": {
+                "epoch": 1,
+                "membership_head": "22".repeat(32),
+                "message": meta_b64,
+                "paths": meta_b64,
+                "files": {
+                    &doc_id: {
+                        "document": &doc_id,
+                        "base_manifest_root": base_root,
+                        "post_manifest_root": post_root,
+                        "delta_object": delta_addr.as_str()
+                    }
+                }
+            }
+        })
+        .to_string();
+        let addr_out: Value = serde_json::from_str(&commit_address(&commit_v5).unwrap()).unwrap();
+        assert_eq!(addr_out["address"].as_str().unwrap().len(), 64);
+        assert!(addr_out["signing_message"]
+            .as_str()
+            .unwrap()
+            .starts_with(&hashing::hex(b"dynodoc.project-commit-signature\0v5\0")));
+
+        let h2 = chain_hash_v2(
+            &doc_id,
+            addr_out["address"].as_str().unwrap(),
+            1,
+            1,
+            &"aa".repeat(32),
+            &"00".repeat(32),
+        )
+        .unwrap();
+        assert_eq!(h2.len(), 64);
+    }
+}

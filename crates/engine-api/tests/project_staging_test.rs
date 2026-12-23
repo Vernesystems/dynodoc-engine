@@ -188,6 +188,7 @@ fn signed(
     SignedCommit::sign(
         Commit {
             sealed: None,
+            zk_delta: None,
             version: 1,
             project,
             parents,
@@ -2454,6 +2455,7 @@ fn v4(project: Uuid, parents: Vec<Address>, files: BTreeMap<String, FileEntry>) 
         recovery: None,
         same_file_resolutions: Vec::new(),
         sealed: None,
+        zk_delta: None,
         project_resolutions: Vec::new(),
         relocations: Vec::new(),
         merge_policy: None,

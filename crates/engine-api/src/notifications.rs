@@ -35,6 +35,41 @@ pub async fn notify(
     if Some(recipient) == actor {
         return Ok(());
     }
+    // Redact notification payloads to opaque pointers for private / encrypted projects so
+    // no document titles, filenames, or text snippets are stored or leaked in notifications.
+    let payload = if let Some(doc_id) = document {
+        if crate::e2ee::sealed_document(db, doc_id).await? {
+            let project_id: Option<Uuid> = sqlx::query_scalar("select document_project($1)")
+                .bind(doc_id)
+                .fetch_one(&mut *db)
+                .await?;
+            json!({ "private": true, "project_id": project_id })
+        } else {
+            payload
+        }
+    } else {
+        let mut redacted = None;
+        for candidate in [
+            payload
+                .get("project_id")
+                .and_then(Value::as_str)
+                .and_then(|v| v.parse::<Uuid>().ok()),
+            payload
+                .get("space_id")
+                .and_then(Value::as_str)
+                .and_then(|v| v.parse::<Uuid>().ok()),
+            subject,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if crate::e2ee::sealed_project(db, candidate).await? {
+                redacted = Some(json!({ "private": true, "project_id": candidate }));
+                break;
+            }
+        }
+        redacted.unwrap_or(payload)
+    };
     sqlx::query("insert into notification(recipient_id,kind,document_id,actor_id,subject_id,payload) select $1,$2,$3,$4,$5,$6 where exists(select 1 from identity where id=$1 and disabled_at is null and erased_at is null)")
         .bind(recipient)
         .bind(kind)
@@ -76,14 +111,33 @@ pub async fn notify_reviewers(
 }
 
 const ITEM_JSON: &str = "jsonb_build_object(
-    'id',n.id,'kind',n.kind,'created_at',n.created_at,'read',n.read_at is not null,'payload',n.payload,
-    'document',case when d.id is null then null else jsonb_build_object('id',d.id,'title',d.title,'kind',coalesce(d.settings->>'kind','questionnaire'),'role',document_member_role(d.id,$1),'project_id',document_project(d.id)) end,
+    'id',n.id,'kind',n.kind,'created_at',n.created_at,'read',n.read_at is not null,
+    'payload',case
+        when d.id is not null and (d.encryption='sealed' or exists(select 1 from document_storage ds where ds.document_id=d.id and ds.block_hash_key='keyed') or exists(select 1 from project_settings ps where ps.space_id=document_project(d.id) and (ps.encryption_mode<>'none' or ps.retention_mode='zk_delta_only'))) then jsonb_build_object('private',true,'project_id',document_project(d.id))
+        when d.id is null and (
+            (n.payload->>'project_id' ~ '^[0-9a-f-]{36}$' and exists(select 1 from project_settings ps where ps.space_id=(n.payload->>'project_id')::uuid and (ps.encryption_mode<>'none' or ps.retention_mode='zk_delta_only')))
+            or (n.payload->>'space_id' ~ '^[0-9a-f-]{36}$' and exists(select 1 from project_settings ps where ps.space_id=(n.payload->>'space_id')::uuid and (ps.encryption_mode<>'none' or ps.retention_mode='zk_delta_only')))
+            or (n.subject_id is not null and exists(select 1 from project_settings ps where ps.space_id=n.subject_id and (ps.encryption_mode<>'none' or ps.retention_mode='zk_delta_only')))
+        ) then jsonb_build_object('private',true,'project_id',coalesce(
+            case when n.payload->>'project_id' ~ '^[0-9a-f-]{36}$' then (n.payload->>'project_id')::uuid end,
+            case when n.payload->>'space_id' ~ '^[0-9a-f-]{36}$' then (n.payload->>'space_id')::uuid end,
+            n.subject_id
+        ))
+        else n.payload end,
+    'document',case when d.id is null then null when d.encryption='sealed' or exists(select 1 from document_storage ds where ds.document_id=d.id and ds.block_hash_key='keyed') or exists(select 1 from project_settings ps where ps.space_id=document_project(d.id) and (ps.encryption_mode<>'none' or ps.retention_mode='zk_delta_only')) then jsonb_build_object('id',d.id,'title','Private file','kind','private','role',document_member_role(d.id,$1),'project_id',document_project(d.id)) else jsonb_build_object('id',d.id,'title',d.title,'kind',coalesce(d.settings->>'kind','questionnaire'),'role',document_member_role(d.id,$1),'project_id',document_project(d.id)) end,
     'actor',case when a.id is null then null else jsonb_build_object('id',a.id,'name',a.display_name,'email',case when a.erased_at is null and lower(a.email) not like '%@agents.invalid' then a.email end,'is_agent',exists(select 1 from agent_identity ai where ai.identity_id=a.id)) end,
-    'source',(select jsonb_build_object('id',s.id,'title',s.title,'kind',coalesce(s.settings->>'kind','questionnaire'),'role',document_member_role(s.id,$1),
+    'source',case
+        when d.id is not null and (d.encryption='sealed' or exists(select 1 from document_storage ds where ds.document_id=d.id and ds.block_hash_key='keyed') or exists(select 1 from project_settings ps where ps.space_id=document_project(d.id) and (ps.encryption_mode<>'none' or ps.retention_mode='zk_delta_only'))) then null
+        when d.id is null and (
+            (n.payload->>'project_id' ~ '^[0-9a-f-]{36}$' and exists(select 1 from project_settings ps where ps.space_id=(n.payload->>'project_id')::uuid and (ps.encryption_mode<>'none' or ps.retention_mode='zk_delta_only')))
+            or (n.payload->>'space_id' ~ '^[0-9a-f-]{36}$' and exists(select 1 from project_settings ps where ps.space_id=(n.payload->>'space_id')::uuid and (ps.encryption_mode<>'none' or ps.retention_mode='zk_delta_only')))
+            or (n.subject_id is not null and exists(select 1 from project_settings ps where ps.space_id=n.subject_id and (ps.encryption_mode<>'none' or ps.retention_mode='zk_delta_only')))
+        ) then null
+        else (select jsonb_build_object('id',s.id,'title',s.title,'kind',coalesce(s.settings->>'kind','questionnaire'),'role',document_member_role(s.id,$1),
         'filename',(select u.filename from document_upload u where u.document_id=s.id and coalesce(u.report->>'kind','')<>'font' order by u.created_at limit 1))
-      from document s where s.id=case when n.payload->>'source_document_id' ~ '^[0-9a-f-]{36}$' then (n.payload->>'source_document_id')::uuid end and s.deleted_at is null),
+      from document s where s.id=case when n.payload->>'source_document_id' ~ '^[0-9a-f-]{36}$' then (n.payload->>'source_document_id')::uuid end and s.deleted_at is null and s.encryption='none') end,
     'match',(select jsonb_build_object('id',m.id,'status',m.status,'relation',m.relation,'score',m.score) from document_match m where m.id=n.subject_id),
-    'request',(select jsonb_build_object('id',w.id,'name',w.name,'status',case when w.merged_at is not null then 'merged' when w.review_outcome is not null then w.review_outcome when w.submitted_at is null then 'draft' else 'open' end) from workspace_draft w where w.id=n.subject_id)
+    'request',case when d.id is not null and (d.encryption='sealed' or exists(select 1 from document_storage ds where ds.document_id=d.id and ds.block_hash_key='keyed') or exists(select 1 from project_settings ps where ps.space_id=document_project(d.id) and (ps.encryption_mode<>'none' or ps.retention_mode='zk_delta_only'))) then (select jsonb_build_object('id',w.id,'name',null,'status',case when w.merged_at is not null then 'merged' when w.review_outcome is not null then w.review_outcome when w.submitted_at is null then 'draft' else 'open' end) from workspace_draft w where w.id=n.subject_id) else (select jsonb_build_object('id',w.id,'name',w.name,'status',case when w.merged_at is not null then 'merged' when w.review_outcome is not null then w.review_outcome when w.submitted_at is null then 'draft' else 'open' end) from workspace_draft w where w.id=n.subject_id) end
 )";
 
 #[derive(Deserialize)]

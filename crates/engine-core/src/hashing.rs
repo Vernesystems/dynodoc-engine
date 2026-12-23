@@ -106,6 +106,32 @@ pub fn chain_hash(content_hash: &[u8], prev_chain_hash: &[u8]) -> [u8; 32] {
     sha256(&[content_hash, prev_chain_hash])
 }
 
+/// Domain separator for hardened event chain hash v2.
+pub const CHAIN_HASH_V2_DOMAIN: &[u8] = b"dynodoc.chain-hash\0v2\0";
+
+/// Hardened event chain hash v2: binds `(document_id, commit_address, seq, epoch,
+/// content_hash, prev_chain_hash)` to close the v1 unbound-fields audit gap while leaving
+/// v1 [`chain_hash`] untouched for historical replay.
+pub fn chain_hash_v2(
+    document_id: &Uuid,
+    commit_address: &str,
+    seq: i64,
+    epoch: u32,
+    content_hash: &[u8; 32],
+    prev_chain_hash: &[u8; 32],
+) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(CHAIN_HASH_V2_DOMAIN);
+    hasher.update(document_id.as_bytes());
+    hasher.update((commit_address.len() as u64).to_be_bytes());
+    hasher.update(commit_address.as_bytes());
+    hasher.update(seq.to_be_bytes());
+    hasher.update(epoch.to_be_bytes());
+    hasher.update(content_hash);
+    hasher.update(prev_chain_hash);
+    hasher.finalize().into()
+}
+
 /// Why an event does not continue a chain.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("chain broken at seq {seq}: {detail}")]
@@ -201,6 +227,31 @@ mod tests {
         assert_eq!(
             hex(&sha256(&[b"a", b"bc"])),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn chain_hash_v2_binds_document_commit_seq_epoch_and_hashes() {
+        let doc = Uuid::from_u128(1);
+        let commit = "aa".repeat(32);
+        let content = [0x11; 32];
+        let prev = [0x22; 32];
+        let base = chain_hash_v2(&doc, &commit, 1, 1, &content, &prev);
+        assert_ne!(base, chain_hash(&content, &prev));
+        assert_ne!(
+            base,
+            chain_hash_v2(&Uuid::from_u128(2), &commit, 1, 1, &content, &prev)
+        );
+        assert_ne!(
+            base,
+            chain_hash_v2(&doc, &"bb".repeat(32), 1, 1, &content, &prev)
+        );
+        assert_ne!(base, chain_hash_v2(&doc, &commit, 2, 1, &content, &prev));
+        assert_ne!(base, chain_hash_v2(&doc, &commit, 1, 2, &content, &prev));
+        assert_ne!(base, chain_hash_v2(&doc, &commit, 1, 1, &[0x12; 32], &prev));
+        assert_ne!(
+            base,
+            chain_hash_v2(&doc, &commit, 1, 1, &content, &[0x23; 32])
         );
     }
 }

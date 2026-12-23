@@ -881,6 +881,7 @@ impl LocalRepository {
             recovery: None,
             same_file_resolutions: Vec::new(),
             sealed: None,
+            zk_delta: None,
             project_resolutions: records,
             relocations: Vec::new(),
             merge_policy: v4.then(|| EmbeddedPolicy::of(policy)),

@@ -23,6 +23,7 @@ fn generate_key() -> Ed25519KeyPair {
 fn create_genesis_commit(project: DocumentId, key: &Ed25519KeyPair) -> SignedCommit {
     let commit = Commit {
         sealed: None,
+        zk_delta: None,
         version: 1,
         project: project.0,
         parents: vec![],
@@ -47,6 +48,7 @@ fn create_child_commit(
 ) -> SignedCommit {
     let commit = Commit {
         sealed: None,
+        zk_delta: None,
         version: 1,
         project: project.0,
         parents: vec![parent],
