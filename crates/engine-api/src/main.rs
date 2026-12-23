@@ -47,6 +47,7 @@ async fn main() -> anyhow::Result<()> {
         .acquire_timeout(std::time::Duration::from_millis(
             pool_config.acquire_timeout_ms,
         ))
+        .after_release(engine_api::outside_transaction)
         .after_connect(move |connection, _| {
             let statement_timeout = statement_timeout.clone();
             Box::pin(async move {

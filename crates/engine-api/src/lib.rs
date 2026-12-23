@@ -84,6 +84,36 @@ use utoipa::OpenApi;
 pub use auth::AuthConfig;
 pub use stream::Subscriptions;
 
+/// The pool's release check (`PgPoolOptions::after_release`): a connection goes back into the
+/// pool only when it is outside any transaction.
+///
+/// A request cancelled while `begin()` waits for the server's reply (the client went away, or a
+/// deadline passed) returns its connection inside a transaction that sqlx 0.8 has not counted yet,
+/// so nothing rolls it back. Every later statement on that connection would stay uncommitted and
+/// invisible to the other connections until a later `begin()` on it happens to commit it (a
+/// sign-in link issued and then refused a moment later), or lost if the server ends the idle
+/// session. The check is one simple-protocol query (a plain string with no arguments): outside a
+/// transaction it is the first command of its own, so both timestamps are the time it arrived;
+/// inside one, the transaction started earlier, and the pool closes the connection, which rolls
+/// the transaction back. (Not a prepared statement: there the Bind and Execute messages move
+/// statement_timestamp() on, so the two would differ outside a transaction as well.)
+pub fn outside_transaction(
+    connection: &mut sqlx::PgConnection,
+    _: sqlx::pool::PoolConnectionMetadata,
+) -> futures::future::BoxFuture<'_, Result<bool, sqlx::Error>> {
+    use sqlx::{Executor as _, Row as _};
+    Box::pin(async move {
+        let outside: bool = connection
+            .fetch_one("select statement_timestamp() = transaction_timestamp()")
+            .await?
+            .try_get(0)?;
+        if !outside {
+            tracing::warn!("closed a pooled connection a cancelled request left in a transaction");
+        }
+        Ok(outside)
+    })
+}
+
 /// Shared application state handed to every handler via `axum::extract::State`.
 #[derive(Clone)]
 pub struct AppState {
