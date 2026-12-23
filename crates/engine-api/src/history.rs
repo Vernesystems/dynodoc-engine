@@ -305,9 +305,9 @@ async fn recover(
             .await?;
     let inserted = sqlx::query("insert into workspace_draft(id,document_id,name,base_seq,base_state,created_by,source,revision,content_changed_at) values($1,$2,$3,$4,$5,$6,$7,1,now()) on conflict(id) do nothing")
         .bind(draft_id).bind(id).bind(match req.mode {
-            Mode::Restore => format!("Recover content from revision {}", req.through_seq),
-            Mode::Revert => format!("Revert revisions {}–{}", range_start + 1, req.through_seq),
-            Mode::CherryPick => format!("Cherry-pick revisions {}–{}", range_start + 1, req.through_seq),
+            Mode::Restore => format!("Bring back an earlier version (change {})", req.through_seq),
+            Mode::Revert => format!("Undo changes {}–{}", range_start + 1, req.through_seq),
+            Mode::CherryPick => format!("Bring back changes {}–{}", range_start + 1, req.through_seq),
         })
         .bind(head).bind(stored).bind(auth.identity_id).bind(&source).execute(&mut *tx).await?;
     if inserted.rows_affected() != 1 {
