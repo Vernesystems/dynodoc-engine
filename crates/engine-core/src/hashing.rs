@@ -38,8 +38,8 @@ pub fn hex(bytes: &[u8]) -> String {
 /// Numbers keep serde_json's spelling: an integer literal that fits `i64` or `u64` stays an
 /// integer, every other number is an `f64` printed in shortest round-trip form (`1.0`,
 /// `1e-7`, `1e21`). Clients that are not Rust must reproduce that rule (the SDK's
-/// `stableJson`); JSONB normalizes numbers, so a payload with non-canonical numeric
-/// literals could in principle differ across the round-trip.
+/// `stableJson`). JSONB respells some numbers (`1e16`, `-0.0`), so [`crate::log`] converts a
+/// payload's numbers to their stored form before it hashes and inserts them.
 pub fn canonical_json(value: &Value) -> Vec<u8> {
     let mut out = Vec::new();
     write_canonical(value, &mut out);

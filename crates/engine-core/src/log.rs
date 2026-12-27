@@ -39,6 +39,7 @@
 
 use engine_shared::{DocumentId, Event, EventPayload, IdentityId};
 use futures::TryStreamExt;
+use serde_json::Value;
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -110,7 +111,8 @@ pub async fn append_in_tx(
 
     let event_type = payload.event_type();
     let target_node_id = payload.target_node_id().map(|n| n.0.clone());
-    let payload_value = serde_json::to_value(payload)?;
+    let mut payload_value = serde_json::to_value(payload)?;
+    respell_numbers_as_jsonb(&mut payload_value);
     let canonical = canonical_json(&payload_value);
 
     let content_hash = content_hash(
@@ -171,6 +173,28 @@ pub async fn append_in_tx(
     .await?;
 
     Ok(inserted)
+}
+
+/// Respell each number as it reads back from JSONB, so the hash covers the stored bytes.
+/// PostgreSQL keeps a number as an exact decimal: it drops the sign of `-0.0` and writes
+/// `1e16` in full, which reads back as an integer when it fits `i64` or `u64`. serde_json
+/// starts using a positive exponent at `1e16`; every other `f64` reads back as itself.
+fn respell_numbers_as_jsonb(value: &mut Value) {
+    match value {
+        Value::Object(map) => map.values_mut().for_each(respell_numbers_as_jsonb),
+        Value::Array(items) => items.iter_mut().for_each(respell_numbers_as_jsonb),
+        Value::Number(number) if number.is_f64() => match number.as_f64() {
+            Some(0.0) => *value = Value::from(0.0),
+            // `f64` displays its shortest round-trip digits in full, without an exponent.
+            Some(x) if x.abs() >= 1e16 => {
+                if let Ok(stored) = x.to_string().parse() {
+                    *number = stored;
+                }
+            }
+            _ => {}
+        },
+        _ => {}
+    }
 }
 
 /// Run the post-commit snapshot step for a batch of just-committed events: take an
@@ -391,7 +415,6 @@ mod tests {
 
     use super::*;
     use proptest::prelude::*;
-    use serde_json::Value;
 
     /// A standalone copy of the verify loop over synthetic rows, so the
     /// tamper/reorder properties can be checked without Postgres.

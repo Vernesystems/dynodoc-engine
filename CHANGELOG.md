@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Event hashes cover numbers as JSONB stores them - 2026-12-27
+
+- An event whose payload held a number that JSONB respells (`1e16`, `-0.0`) failed chain
+  verification permanently. Its numbers are now converted before hashing and storing. Hash
+  formulas and stored events are unchanged; an event already stored this way still fails.
+
 ### Dependencies - 2026-12-03
 
 - `hpke` 0.12.0 to 0.15.2 (#195, key grants migrated to `hpke` 0.15).

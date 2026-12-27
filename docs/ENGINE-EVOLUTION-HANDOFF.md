@@ -1,5 +1,13 @@
 # Engine evolution handoff
 
+## Source: event hashes cover numbers as JSONB stores them (27 December 2026, branch `fix/jsonb-number-chain-break`)
+
+`append_in_tx` hashed the payload before PostgreSQL stored it as JSONB, which respells some numbers (`1e16` as an integer,
+`-0.0` as `0.0`). Such an event failed `verify_chain` permanently. `respell_numbers_as_jsonb` now converts the payload before it
+is hashed and stored. The hash formulas, stored events and migrations are unchanged, and the same change is on the branch of the
+same name in the application repository. Checked on PostgreSQL 16: both new tests in `event_log_test.rs` fail without the fix, and the hash and
+chain tests pass with it. Limit: an event stored with such a number before this fix still fails verification.
+
 ## Source: the 15 open pull requests of the public engine repository integrated (22 November 2026)
 
 All 15 open pull requests in `ArefinAlter/dynodoc-engine` were reviewed against current `main` (the 4f0e7a3 port, #136) and

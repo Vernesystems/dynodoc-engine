@@ -12,7 +12,8 @@ use engine_core::log::{
     ZERO_HASH,
 };
 use engine_shared::{DocumentId, EventPayload, IdentityId, NodeId};
-use serde_json::json;
+use proptest::{prelude::*, strategy::ValueTree, test_runner::TestRunner};
+use serde_json::{json, Value};
 use sqlx::PgPool;
 
 /// Seed an identity, a document, and one node (so events may target it via the FK).
@@ -470,4 +471,60 @@ async fn known_limit_chain_copy_to_other_document_verifies(pool: PgPool) -> anyh
     verify_chain(&pool, source).await?;
     verify_chain(&pool, DocumentId(other)).await?;
     Ok(())
+}
+
+/// Append `values` as field edits, `per_event` numbers each, then check that the chain
+/// verifies and that no number changed value on its way through JSONB.
+async fn append_numbers(pool: &PgPool, values: &[Value], per_event: usize) -> anyhow::Result<()> {
+    let (actor, doc, node) = seed(pool).await?;
+    let mut tx = pool.begin().await?;
+    for chunk in values.chunks(per_event) {
+        let payload = EventPayload::FieldEdited {
+            node_id: node.clone(),
+            field: "numbers".into(),
+            value: json!({ "nested": [chunk] }),
+        };
+        let event = append_in_tx(&mut tx, doc, &payload, actor).await?;
+        let stored = event.payload["value"]["nested"][0].as_array().unwrap();
+        assert_eq!(stored.len(), chunk.len());
+        for (sent, stored) in chunk.iter().zip(stored) {
+            assert_eq!(sent.as_f64(), stored.as_f64(), "{sent} stored as {stored}");
+        }
+    }
+    tx.commit().await?;
+    verify_chain(pool, doc).await?;
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn numbers_jsonb_respells_keep_the_chain_verifiable(pool: PgPool) -> anyhow::Result<()> {
+    let numbers: Vec<Value> = serde_json::from_str(
+        "[1e16, -1e16, -0.0, -0, 0.0, 1.0, 1e15, 9999999999999998.0, 1.2345678901234567e19,
+          9223372036854775807, -9223372036854775808, -9.223372036854775808e18,
+          18446744073709551615, 18446744073709551616, 1.8446744073709550e19, 1e21, 1e-7,
+          5e-324, 1.7976931348623157e308]",
+    )?;
+    // One number per event, so a failure names it by its seq.
+    append_numbers(&pool, &numbers, 1).await
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn random_numbers_keep_the_chain_verifiable(pool: PgPool) -> anyhow::Result<()> {
+    let literal = |text: String| serde_json::from_str::<Value>(&text).ok();
+    let number = prop_oneof![
+        any::<f64>().prop_map(|x| json!(x)),
+        (-2e19..2e19).prop_map(|x: f64| json!(x)),
+        any::<i64>().prop_map(|x| json!(x)),
+        any::<u64>().prop_map(|x| json!(x)),
+        // Few digits with an exponent around the 64-bit integer limits.
+        (-9999i64..9999, 10..20)
+            .prop_filter_map("finite", move |(m, e)| literal(format!("{m}e{e}"))),
+        (any::<i64>(), -340..290)
+            .prop_filter_map("finite", move |(m, e)| literal(format!("{m}e{e}"))),
+    ];
+    let numbers = prop::collection::vec(number, 60_000)
+        .new_tree(&mut TestRunner::deterministic())
+        .unwrap()
+        .current();
+    append_numbers(&pool, &numbers, 1_000).await
 }
